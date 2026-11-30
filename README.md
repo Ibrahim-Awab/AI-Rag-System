@@ -1,0 +1,1478 @@
+# Intelligent Document Q&A — RAG Application
+
+> **Status:** Phase A (Documentation & Architecture) complete. No application code has been written yet.
+> This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
+
+---
+
+## Table of Contents
+
+1. [Overview & Goals](#1-overview--goals)
+2. [Core Vocabulary: Raw Text → Chunk → Embedding → Vector → Context](#2-core-vocabulary)
+3. [High-Level Architecture](#3-high-level-architecture)
+4. [Technology Stack](#4-technology-stack)
+5. [Project Structure](#5-project-structure)
+6. [Architectural Decisions](#6-architectural-decisions)
+7. [The RAG Pipeline, Phase by Phase (Phases 1–14)](#7-the-rag-pipeline-phase-by-phase)
+8. [API Reference](#8-api-reference)
+9. [Data Models](#9-data-models)
+10. [Configuration](#10-configuration)
+11. [Security](#11-security)
+12. [Frontend Design](#12-frontend-design)
+13. [Testing Strategy](#13-testing-strategy)
+14. [End-to-End Walkthrough](#14-end-to-end-walkthrough)
+15. [Development Roadmap (Phases A–M)](#15-development-roadmap)
+
+---
+
+## 1. Overview & Goals
+
+**What this application does:** a user uploads documents (PDF, DOCX, PPTX, XLSX, TXT), and then asks questions in natural language. The application finds the passages in those documents that are most relevant to the question and asks a Large Language Model (LLM) to answer *using only those passages*, showing exactly which document and page each part of the answer came from.
+
+This technique is called **Retrieval-Augmented Generation (RAG)**:
+
+- **Retrieval** — find relevant text using semantic (meaning-based) search over a vector database.
+- **Augmented** — insert that text into the prompt sent to the LLM.
+- **Generation** — the LLM writes an answer grounded in the inserted text.
+
+**Why RAG instead of just asking the LLM?**
+
+| Problem with a plain LLM | How RAG fixes it |
+|---|---|
+| It has never seen your private documents. | We give it the relevant parts at question time. |
+| It can confidently invent ("hallucinate") facts. | We instruct it to answer only from provided context and to say when the answer is missing. |
+| You can't verify where an answer came from. | Every answer comes with source citations (document, page, excerpt). |
+| Fine-tuning a model on your documents is expensive and slow to update. | Adding a document to RAG takes seconds; deleting it removes its knowledge instantly. |
+
+**Project goals**
+
+1. **Learning** — every stage of the pipeline is implemented explicitly in its own module, with comments, so each step can be inspected, tested and explained. No "magic" single-call RAG frameworks.
+2. **Portfolio** — a polished full-stack application (FastAPI + Next.js) with a professional UI, tests, documentation and sensible engineering practices.
+
+---
+
+## 2. Core Vocabulary
+
+These five terms are easy to confuse. We'll follow one tiny example document — `employee_handbook.pdf` — through all of them.
+
+| Term | What it is | Example | Where it lives |
+|---|---|---|---|
+| **Raw text** | Characters extracted from a file, per page/section, before any processing. | `"  Annual   Leave\n\nEmployees are entitled to 25 days of paid\nannual leave per calendar year. Unused days..."` | In memory during ingestion only |
+| **Chunk** | A small, cleaned piece of raw text (≈ 800 characters) with metadata, small enough to embed meaningfully. | `"Annual Leave\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over..."` + `{document_id, filename, page_number: 4, chunk_index: 12}` | ChromaDB (`documents` field + metadata) |
+| **Embedding** | The *process* (and its result) of turning text into a list of numbers that captures meaning, done by a neural network. | `embed("Annual Leave\nEmployees are...")` | Computed by Sentence Transformers |
+| **Vector** | The list of numbers itself. For `all-MiniLM-L6-v2` it has **384** floats. | `[0.0213, -0.0871, 0.0442, ..., 0.0119]` (384 values) | ChromaDB (`embeddings` field) |
+| **Context** | The retrieved chunks, formatted and labelled, that we paste into the LLM prompt. | `[Source 1] employee_handbook.pdf, page 4:\nAnnual Leave\nEmployees are entitled to 25 days...` | Built per question, sent to the LLM, not stored |
+
+> In everyday speech "embedding" and "vector" are often used interchangeably. In this document: *embedding* emphasises "a vector that represents meaning", *vector* emphasises "a list of numbers we do math on".
+
+---
+
+## 3. High-Level Architecture
+
+There are two pipelines: **ingestion** (runs once per uploaded document) and **query** (runs on every question).
+
+### 3.1 Ingestion pipeline (offline, per document)
+
+```
+ ┌────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+ │ 1. Upload  │──▶│ 2. Extract   │──▶│ 3. Clean     │──▶│ 4. Chunk     │──▶│ 5. Embed     │──▶│ 6. Store     │
+ │ validate,  │   │ PyMuPDF,     │   │ normalize    │   │ recursive    │   │ MiniLM-L6-v2 │   │ ChromaDB     │
+ │ save file, │   │ python-docx, │   │ whitespace,  │   │ splitter,    │   │ 384-dim      │   │ (cosine      │
+ │ doc ID     │   │ pptx, pandas │   │ unicode      │   │ overlap      │   │ vectors      │   │  space)      │
+ └────────────┘   └──────────────┘   └──────────────┘   └──────────────┘   └──────────────┘   └──────────────┘
+       │                                                                                            │
+       └──────── SQLite: documents table (status: uploaded → processing → ready | failed) ◀─────────┘
+```
+
+### 3.2 Query pipeline (online, per question)
+
+```
+ ┌─────────────┐   ┌──────────────┐   ┌───────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
+ │ 7. Question │──▶│ 7. Embed     │──▶│ 8. Similarity │──▶│ 9. Build     │──▶│ 10. LLM      │──▶│ 11. Answer + │
+ │ + history   │   │ question     │   │ search top-K, │   │ context with │   │ generation   │   │ citations    │
+ │ (Phase 12)  │   │ (same model) │   │ threshold     │   │ source labels│   │ (OpenAI)     │   │ to frontend  │
+ └─────────────┘   └──────────────┘   └───────────────┘   └──────────────┘   └──────────────┘   └──────────────┘
+                                                                                                       │
+                                     SQLite: conversations + messages (Phase 12) ◀─────────────────────┘
+```
+
+### 3.3 System components
+
+```mermaid
+flowchart LR
+    UI[Next.js Frontend<br/>Dashboard · Documents · Chat · Settings] -- REST/JSON --> API[FastAPI Backend<br/>routes → services]
+    API --> FS[(Local file storage<br/>backend/storage/)]
+    API --> SQL[(SQLite<br/>documents, conversations,<br/>messages, settings)]
+    API --> CH[(ChromaDB persistent<br/>backend/chroma_db/)]
+    API --> ST[Sentence Transformers<br/>all-MiniLM-L6-v2, local CPU]
+    API --> LLM[OpenAI API<br/>configurable model]
+```
+
+**Responsibility split**
+
+- **Frontend** — presentation, user input, polling processing status, rendering citations. No business logic, never talks to OpenAI or ChromaDB directly, never sees the API key.
+- **Route handlers** (`app/api/routes/`) — parse/validate HTTP input with Pydantic, call one service function, map results/exceptions to HTTP responses. No business logic.
+- **Services** (`app/services/`) — one module per pipeline stage. Pure, testable functions where possible.
+- **Persistence** — SQLite for relational/application data, ChromaDB for vectors, the filesystem for original uploaded files.
+
+---
+
+## 4. Technology Stack
+
+Exact versions are pinned in `backend/requirements.txt` and `frontend/package.json` during Phase B / Phase K. The ranges below are the intended compatible versions.
+
+### Backend
+
+| Library | Purpose | Notes |
+|---|---|---|
+| Python 3.12 | Runtime | Matches local environment |
+| FastAPI | HTTP API framework | Async routes, automatic OpenAPI docs at `/docs` |
+| Pydantic v2 + pydantic-settings | Request/response schemas, typed config from `.env` | |
+| Uvicorn | ASGI server | `uvicorn app.main:app --reload` |
+| python-multipart | Multipart file uploads in FastAPI | Required for `UploadFile` |
+| PyMuPDF (`fitz`) | PDF text extraction | Fast, page-aware |
+| python-docx | DOCX extraction | Paragraphs, headings, tables |
+| python-pptx | PPTX extraction | Slide text frames, tables, notes |
+| pandas + openpyxl | XLSX extraction | One section per sheet |
+| sentence-transformers | Embedding model runtime | Pulls in PyTorch + HuggingFace tokenizers |
+| ChromaDB | Persistent vector database | `PersistentClient`, cosine space |
+| NumPy | Manual vector math (cosine similarity verification, evaluation) | |
+| openai | LLM client | Model configurable via env |
+| tiktoken | Token counting for context budget | Matches OpenAI tokenizers |
+| SQLite (stdlib `sqlite3`) | Documents, conversations, messages, settings | No ORM — plain SQL for transparency |
+| pytest + httpx | Unit and API tests | FastAPI `TestClient` |
+
+### Frontend
+
+| Library | Purpose |
+|---|---|
+| Next.js (App Router) + React | Framework, routing (`app/` directory) |
+| TypeScript | Type safety; types mirror backend Pydantic schemas |
+| Tailwind CSS | Styling |
+| shadcn/ui | Accessible components (Button, Card, Dialog, Table, Slider, Tabs, Badge, Toast/Sonner, Sheet...) |
+| Lucide React | Icons |
+| next-themes | Light/dark mode |
+| react-dropzone | Drag-and-drop upload |
+| react-markdown | Render LLM answers (lists, bold, code) safely |
+
+---
+
+## 5. Project Structure
+
+```
+rag/
+├── project.md                      # This file — architecture & implementation guide
+├── README.md                       # Quick start, screenshots, feature summary (Phase M)
+├── .gitignore                      # Ignores .env, storage/, chroma_db/, node_modules/, .venv/
+│
+├── backend/
+│   ├── requirements.txt            # Pinned Python dependencies
+│   ├── .env.example                # All configuration variables, no secrets
+│   ├── app/
+│   │   ├── main.py                 # FastAPI app factory: CORS, routers, exception handlers, startup
+│   │   ├── api/
+│   │   │   ├── dependencies.py     # Shared FastAPI dependencies (e.g. settings, db connection)
+│   │   │   └── routes/
+│   │   │       ├── documents.py    # Upload / list / get / delete documents, list a doc's chunks
+│   │   │       ├── chat.py         # Ask question, conversation history, delete conversation
+│   │   │       ├── settings.py     # Read / update retrieval settings
+│   │   │       ├── evaluation.py   # Run retrieval evaluation, inspect raw search results
+│   │   │       └── health.py       # Liveness + dependency checks
+│   │   ├── core/
+│   │   │   ├── config.py           # Pydantic Settings loaded from .env
+│   │   │   ├── logging.py          # Structured JSON logging setup
+│   │   │   └── exceptions.py       # Domain exceptions (UnsupportedFileError, ExtractionError, ...)
+│   │   ├── db/
+│   │   │   ├── database.py         # SQLite connection + schema creation
+│   │   │   └── repositories.py     # Plain-SQL CRUD for documents, conversations, messages, settings
+│   │   ├── services/
+│   │   │   ├── document_service.py     # Orchestrates ingestion: Phase 1 → 6, status updates, deletion
+│   │   │   ├── extraction_service.py   # Phase 2: file → list[ExtractedSection]
+│   │   │   ├── preprocessing_service.py# Phase 3: clean & normalize text
+│   │   │   ├── chunking_service.py     # Phase 4: recursive splitter with overlap
+│   │   │   ├── embedding_service.py    # Phase 5 & 7: text → 384-dim vectors
+│   │   │   ├── vector_store_service.py # Phase 6 & 8: ChromaDB wrapper (upsert, query, delete)
+│   │   │   ├── retrieval_service.py    # Phase 8: distance → similarity, threshold, top-K
+│   │   │   ├── context_service.py      # Phase 9: build labelled, deduplicated, token-budgeted context
+│   │   │   ├── llm_service.py          # Phase 10: LLMProvider interface + OpenAIProvider
+│   │   │   ├── chat_service.py         # Phases 7–12 orchestration for one question
+│   │   │   └── evaluation_service.py   # Phase 14: Precision@K, Recall@K, MRR
+│   │   ├── models/
+│   │   │   └── schemas.py          # Pydantic request/response models
+│   │   └── utils/
+│   │       ├── file_validation.py  # Extension, magic-byte MIME, size, safe filenames
+│   │       └── vector_math.py      # NumPy cosine_similarity() for learning & verification
+│   ├── evaluation/
+│   │   └── sample_eval_set.json    # Hand-labelled questions → expected chunk/page IDs
+│   ├── storage/                    # Uploaded original files (git-ignored)
+│   ├── chroma_db/                  # ChromaDB persistent data (git-ignored)
+│   ├── data/                       # SQLite database file app.db (git-ignored)
+│   └── tests/
+│       ├── conftest.py             # Fixtures: temp dirs, fake embedder, fake LLM
+│       ├── fixtures/               # Tiny sample.pdf/.docx/.pptx/.xlsx/.txt
+│       ├── test_file_validation.py
+│       ├── test_extraction_service.py
+│       ├── test_preprocessing_service.py
+│       ├── test_chunking_service.py
+│       ├── test_embedding_service.py
+│       ├── test_vector_math.py
+│       ├── test_retrieval_service.py
+│       ├── test_context_service.py
+│       ├── test_evaluation_service.py
+│       └── test_api.py
+│
+└── frontend/
+    ├── package.json
+    ├── .env.local.example          # NEXT_PUBLIC_API_BASE_URL
+    ├── app/
+    │   ├── layout.tsx              # Root layout: ThemeProvider, Sidebar, Toaster
+    │   ├── page.tsx                # Dashboard
+    │   ├── documents/page.tsx      # Upload + library
+    │   ├── chat/page.tsx           # Chat (new conversation)
+    │   ├── chat/[conversationId]/page.tsx  # Existing conversation
+    │   └── settings/page.tsx       # Retrieval settings, model info
+    ├── components/
+    │   ├── ui/                     # shadcn/ui generated components
+    │   ├── layout/                 # Sidebar, Header, ThemeToggle, MobileNav
+    │   ├── dashboard/              # StatCard, RecentActivity, QuickUpload
+    │   ├── documents/              # UploadDropzone, DocumentTable, StatusBadge, ChunkViewerSheet
+    │   ├── chat/                   # MessageList, MessageBubble, ChatInput, SourceCitations,
+    │   │                           # RetrievedContextPanel, DocumentFilter, SuggestedQuestions,
+    │   │                           # ConversationList
+    │   └── settings/               # RetrievalSettingsForm, ModelInfoCard
+    ├── hooks/                      # useDocuments (with polling), useChat, useSettings, useHealth
+    ├── lib/                        # api.ts (typed fetch client + error parsing), utils.ts, format.ts
+    ├── types/                      # api.ts — TS types mirroring backend schemas
+    └── public/
+```
+
+### Structural changes vs. the suggested layout (and why)
+
+| Change | Reason |
+|---|---|
+| Added `app/db/` | Document status, chat history and settings are relational data that must survive restarts. ChromaDB is a vector store, not an application database. Keeping SQL in one place keeps services free of storage details. |
+| Added `app/core/exceptions.py` | Typed domain exceptions let services stay HTTP-agnostic; `main.py` maps them to HTTP status codes in one place (Phase 13). |
+| Added `context_service.py` | Context construction (Phase 9) has its own logic (dedup, token budget, labelling) and deserves isolated unit tests rather than being buried in `chat_service`. |
+| Added `evaluation_service.py`, `routes/evaluation.py`, `backend/evaluation/` | Phase 14 requires measurable retrieval quality and chunk inspection. |
+| Added `routes/health.py` | Keeps `/api/health` separate from business routes. |
+| Added `utils/vector_math.py` | A hand-written cosine similarity used to *verify* ChromaDB's numbers — a key learning artifact. |
+| Added `backend/data/` | Location of the SQLite file, separate from vectors and uploads so each can be wiped independently. |
+
+---
+
+## 6. Architectural Decisions
+
+| # | Decision | Choice | Rationale / trade-off |
+|---|---|---|---|
+| D1 | Application data store | SQLite via stdlib `sqlite3`, plain SQL | Zero setup, file-based, transparent. An ORM (SQLAlchemy) would hide SQL we want to learn. Upgrade path: PostgreSQL. |
+| D2 | Ingestion execution | FastAPI `BackgroundTasks` | Upload returns a `201` response immediately with `status="processing"`; the frontend polls. Simple and sufficient for a single-process app. Limitation: work is lost if the server restarts mid-processing (on startup we mark stale `processing` docs as `failed`). Upgrade path: Celery/RQ/Arq task queue. |
+| D3 | Chunking | Own recursive character splitter | The learning goal is to understand chunking. LangChain's `RecursiveCharacterTextSplitter` implements the same algorithm and is documented as a drop-in alternative. |
+| D4 | Who computes embeddings | Our `embedding_service`, not Chroma's built-in embedding function | Keeps the pipeline explicit and guarantees the identical model for documents and queries. Chroma only stores and searches vectors. |
+| D5 | Similarity metric | Chroma collection with `hnsw:space = "cosine"`; convert `similarity = 1 − distance` | Cosine is standard for sentence embeddings. Conversion happens in one place: `retrieval_service`. |
+| D6 | LLM abstraction | `LLMProvider` abstract base class with `generate(messages) -> LLMResult`; `OpenAIProvider` implementation; selected via `LLM_PROVIDER` | Adding Anthropic/Ollama later = one new class. No heavier abstraction than that. |
+| D7 | Runtime settings | Defaults in `.env`; user overrides persisted in SQLite `settings` table; `GET/PUT /api/settings` | Settings page must change behaviour without restarting. Chunk size/overlap affect **new** ingestions only; a "Re-index document" action re-chunks an existing document with current settings. |
+| D8 | Excel support | `.xlsx` only (pandas + openpyxl) | Legacy `.xls` needs `xlrd` and is rare; documented as unsupported with a clear error. |
+| D9 | Conversation isolation | Every conversation has a UUID; LLM history is loaded only by that ID; no global memory | Prevents leakage between sessions (Phase 12). |
+| D10 | No authentication | Single-user local app | Documented as future work; the architecture leaves room (all queries go through repositories that could take a `user_id`). |
+| D11 | No streaming initially | Request/response JSON | Simpler to build and test; streaming via SSE is a documented future improvement. |
+
+---
+
+## 7. The RAG Pipeline, Phase by Phase
+
+Each phase below uses the same nine headings:
+**What** · **Why** · **Technology** · **Input** · **Output** · **How it works internally** · **Backend module/function** · **Failure handling** · **Example**.
+
+Function signatures are the intended design; they will be kept in sync with the code as it's implemented.
+
+---
+
+### Phase 1 — Document Upload
+
+**What happens**
+The user drags one or more files onto the upload area. Each file is sent to `POST /api/documents/upload`. The backend validates it, saves it to disk under a server-generated name, creates a `documents` row with a new UUID, and schedules background processing (Phases 2–6).
+
+**Why we need it**
+Everything downstream depends on a safe, known file on disk and a stable identifier that ties together the original file, its SQLite record, and all of its vectors in ChromaDB (so we can later delete them all together).
+
+**Technology**
+FastAPI `UploadFile` (python-multipart), `uuid.uuid4()`, `pathlib`, SQLite, FastAPI `BackgroundTasks`.
+
+**Input**
+A multipart HTTP request with one file field (`file`). The frontend sends multiple files as parallel requests so each gets its own progress and error state.
+
+**Output**
+```json
+{
+  "id": "3f1c9a2e-7b4d-4e0a-9c1f-2a8d5e6b7c90",
+  "filename": "employee_handbook.pdf",
+  "file_type": "pdf",
+  "size_bytes": 482133,
+  "status": "processing",
+  "chunk_count": 0,
+  "created_at": "2026-12-01T10:15:02Z"
+}
+```
+
+**How it works internally**
+1. **Extension check** — lower-cased suffix must be in the allow-list `{.pdf, .docx, .pptx, .xlsx, .txt}`.
+2. **Size check** — the upload is streamed to a temporary file in 1 MB blocks; if the running total exceeds `MAX_UPLOAD_SIZE_MB` (default 25 MB), we stop reading and reject. (Checking `Content-Length` alone is not trustworthy.)
+3. **Content (magic-byte) check** — the client-supplied MIME type is easy to fake, so we inspect the first bytes:
+   - PDF starts with `%PDF-`.
+   - DOCX/PPTX/XLSX are ZIP archives (start with `PK\x03\x04`) and must contain `word/document.xml`, `ppt/presentation.xml`, or `xl/workbook.xml` respectively.
+   - TXT must decode as UTF-8 (with fallback to `cp1252`/`latin-1`) and contain no NUL bytes.
+4. **Filename sanitisation** — the original name is kept *only as display metadata* (stripped of path components via `Path(name).name`, control characters removed, length-limited). The file on disk is stored as `storage/{document_id}{ext}` — the user never controls the path, which prevents path traversal (`../../etc/passwd`).
+5. **Duplicate detection (optional)** — a SHA-256 hash of the content is stored; uploading an identical file returns a `409` pointing to the existing document.
+6. **Record creation** — insert into `documents` with `status = "processing"`.
+7. **Schedule processing** — `background_tasks.add_task(document_service.process_document, document_id)`.
+
+Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`.
+
+**Backend module/function**
+- `api/routes/documents.py::upload_document()`
+- `utils/file_validation.py::validate_extension()`, `save_upload_with_size_limit()`, `validate_file_signature()`, `sanitize_display_filename()`
+- `services/document_service.py::create_document()`, `process_document()`
+- `db/repositories.py::DocumentRepository.create()`
+
+**Failure handling**
+| Failure | Response |
+|---|---|
+| Extension not allowed | `415 Unsupported Media Type` — "Only PDF, DOCX, PPTX, XLSX and TXT files are supported." |
+| File too large | `413 Payload Too Large` — "File exceeds the 25 MB limit." |
+| Content doesn't match extension | `415` — "File content does not match its .docx extension." |
+| Empty file | `400` — "The uploaded file is empty." |
+| Duplicate | `409` — includes the existing `document_id`. |
+| Disk write error | `500` — temp file removed, nothing inserted into SQLite. |
+
+**Example**
+User drops `Q3_report.xlsx` (2.1 MB). Extension OK → streamed size 2.1 MB OK → starts with `PK\x03\x04` and contains `xl/workbook.xml` OK → saved as `storage/9b0e...a1.xlsx` → row inserted with `status="processing"` → response returned in ~50 ms → processing continues in the background.
+
+---
+
+### Phase 2 — Text Extraction
+
+**What happens**
+The background task opens the stored file and extracts its text as a list of **sections**, where a section is a page (PDF), a slide (PPTX), a sheet (XLSX) or a logical block of the document (DOCX/TXT). Each section carries location metadata.
+
+**Why we need it**
+Embedding models and LLMs work on text, not binary file formats. Extracting *per page/section* (rather than one giant string) lets us later cite "page 4" or "slide 7".
+
+**Technology**
+PyMuPDF (`fitz`), python-docx, python-pptx, pandas + openpyxl, Python's built-in text decoding.
+
+**Input**
+`file_path: Path`, `file_type: str`.
+
+**Output**
+```python
+@dataclass
+class ExtractedSection:
+    text: str               # raw text of this page/slide/sheet/section
+    page_number: int | None # 1-based PDF page or PPTX slide number
+    section_title: str | None  # e.g. sheet name, slide title, DOCX heading
+```
+```python
+[
+  ExtractedSection(text="Employee Handbook\n2026 Edition\n...", page_number=1, section_title=None),
+  ExtractedSection(text="  Annual   Leave\n\nEmployees are entitled to 25 days...", page_number=4, section_title=None),
+  ...
+]
+```
+
+**How it works internally (per format)**
+
+| Format | Library call | Section = | Notes |
+|---|---|---|---|
+| PDF | `fitz.open(path)`; for each `page`: `page.get_text("text", sort=True)` | Page | `sort=True` orders text blocks top-to-bottom, left-to-right, which helps multi-column layouts. |
+| DOCX | `docx.Document(path)`; iterate `doc.paragraphs` and `doc.tables` | Heading-delimited block | DOCX has no reliable "pages" (page breaks are computed by Word at render time), so we split at `Heading 1/2` styles and record the heading as `section_title`. Tables are serialised row by row as `cell | cell | cell`. `page_number` = `None`. |
+| PPTX | `pptx.Presentation(path)`; for each slide: each `shape.has_text_frame` → paragraphs; tables; `slide.notes_slide` | Slide | Slide title becomes `section_title`; speaker notes appended under "Notes:". |
+| XLSX | `pd.read_excel(path, sheet_name=None, engine="openpyxl")` → `dict[sheet_name, DataFrame]` | Sheet | Each row is serialised as `"Column A: value; Column B: value"` so the *meaning* (header ↔ value) survives embedding. Empty rows/columns dropped. Very large sheets are capped by `MAX_EXCEL_ROWS` (default 5,000) with a warning. |
+| TXT | `path.read_bytes().decode("utf-8")`, fallback `cp1252`, then `latin-1` | Whole file (one section) | Chunking (Phase 4) handles splitting. |
+
+**Scanned PDFs and OCR**
+A scanned PDF is a sequence of *images* of pages; it contains no text layer, so `get_text()` returns empty strings. Extracting text from images requires **OCR (Optical Character Recognition)**, e.g. Tesseract via `pytesseract`, or PyMuPDF's built-in OCR integration (`page.get_textpage_ocr()`, which needs Tesseract installed).
+
+In this project OCR is an **optional future extension**. We *detect* the situation instead: if a PDF has pages but the total extracted text is below a small threshold (e.g. < 20 characters per page on average), processing fails with a clear message: *"This PDF appears to be scanned (no text layer). OCR is not enabled."*
+
+**Backend module/function**
+- `services/extraction_service.py::extract_text(file_path, file_type) -> list[ExtractedSection]` — dispatcher
+- `_extract_pdf()`, `_extract_docx()`, `_extract_pptx()`, `_extract_xlsx()`, `_extract_txt()`
+
+**Failure handling**
+| Failure | Handling |
+|---|---|
+| Corrupt / password-protected PDF | `fitz` raises or `doc.needs_pass` is true → `ExtractionError("PDF is encrypted or corrupt")` → document `status="failed"`. |
+| Scanned PDF (no text) | `ExtractionError("appears to be scanned...")`. |
+| Invalid DOCX/PPTX/XLSX zip | Library raises → wrapped in `ExtractionError`. |
+| Undecodable TXT | Fallback encodings; `latin-1` never fails, so worst case some odd characters (cleaned in Phase 3). |
+| No text at all | `ExtractionError("No extractable text found")`. |
+
+All errors are logged with `document_id` and stored in `documents.error_message`, which the UI shows on the failed row.
+
+**Example**
+`employee_handbook.pdf` (12 pages) → 12 `ExtractedSection`s. Page 4's raw text:
+```
+  Annual   Leave
+
+Employees are entitled to 25 days of paid
+annual leave per calendar year. Unused days
+(max 5) may be carried over.
+```
+
+---
+
+### Phase 3 — Text Cleaning and Preprocessing
+
+**What happens**
+Each section's raw text is normalised: Unicode normalisation, invalid/control characters removed, broken line-wrapping repaired, excess whitespace collapsed, empty sections dropped — while keeping paragraph breaks and headings.
+
+**Why it matters**
+- **Better embeddings** — `"Annual   Leave"` and `"Annual Leave"` should look identical to the model; junk characters waste the model's limited token budget (Phase 5).
+- **Better chunk boundaries** — the chunker splits on paragraph breaks (`\n\n`); if those are preserved and noise is removed, chunks align with real paragraphs.
+- **Better citations** — excerpts shown to the user are readable.
+- **Cost** — fewer wasted tokens in the LLM prompt.
+
+We deliberately do **not** lowercase, remove stop-words, or stem: modern transformer models are trained on natural text and use case and function words as signal.
+
+**Technology**
+Python standard library: `unicodedata`, `re`.
+
+**Input**
+`list[ExtractedSection]` (raw).
+
+**Output**
+`list[ExtractedSection]` (cleaned; empty sections removed).
+
+**How it works internally** — `clean_text(text)` applies, in order:
+1. `unicodedata.normalize("NFKC", text)` — converts compatibility characters: ligatures `ﬁ → fi`, full-width digits, non-breaking spaces → normal spaces.
+2. Remove control characters except `\n` and `\t` (category `Cc`), and the replacement char `�`, zero-width spaces.
+3. Normalise line endings `\r\n`/`\r` → `\n`.
+4. Re-join words hyphenated across line breaks: `"employ-\nees" → "employees"`.
+5. Join single line breaks inside a paragraph (PDF hard-wraps): a `\n` not followed by another `\n` becomes a space — *unless* the next line looks like a list item (`-`, `•`, `1.`) or the current line looks like a heading (short, no ending punctuation).
+6. Collapse runs of spaces/tabs into one space; collapse 3+ newlines into exactly 2 (one paragraph break).
+7. Strip each line and the whole text.
+
+Sections whose cleaned text is shorter than `MIN_SECTION_CHARS` (default 1) are dropped and counted in the logs (`empty_pages_skipped=3`).
+
+**Backend module/function**
+- `services/preprocessing_service.py::clean_text(text: str) -> str`
+- `services/preprocessing_service.py::preprocess_sections(sections) -> list[ExtractedSection]`
+
+**Failure handling**
+Cleaning is pure string manipulation and doesn't raise in practice. If *every* section ends up empty, `document_service` fails the document with "No meaningful text after cleaning".
+
+**Example**
+Before:
+```
+  Annual   Leave\n\nEmployees are entitled to 25 days of paid\nannual leave per calendar year. Unused days\n(max 5) may be carried over.
+```
+After:
+```
+Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over.
+```
+
+---
+
+### Phase 4 — Text Chunking
+
+**What happens**
+Each cleaned section is split into overlapping chunks of roughly `chunk_size` characters (default **800**) with `chunk_overlap` characters (default **150**) shared between neighbours. Every chunk gets metadata.
+
+**Why we cannot embed a whole document**
+1. **Model input limit** — `all-MiniLM-L6-v2` reads at most **256 tokens** (≈ 180–200 English words, ≈ 1,000 characters). Anything beyond is silently *truncated* — it would never be searchable.
+2. **Semantic dilution** — an embedding is a single point summarising *all* its text. A 50-page document's vector is an "average" of every topic in it and matches no specific question well. A paragraph-sized chunk has a focused meaning.
+3. **Precise retrieval & citation** — we want to hand the LLM only the 5 most relevant paragraphs, and cite the page they came from.
+4. **LLM context budget & cost** — sending whole documents for every question is slow, expensive, and can exceed the context window.
+
+**Why overlap?** If a key sentence straddles a boundary, overlap ensures it appears intact in at least one chunk.
+
+**Choosing the size**: too small → chunks lack context ("It is 25 days." — what is?); too large → diluted and truncated. 800 characters ≈ 150–200 tokens fits comfortably inside MiniLM's 256-token window.
+
+**Technology**
+Own implementation in pure Python (D3). **Optional alternative:** LangChain's `RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150, separators=["\n\n", "\n", ". ", " ", ""])` implements the same algorithm; it can be swapped in with one line if preferred, but we write our own to understand it.
+
+**Input**
+Cleaned `list[ExtractedSection]`, `document_id`, `filename`, `chunk_size`, `chunk_overlap`.
+
+**Output**
+```python
+@dataclass
+class Chunk:
+    id: str          # "{document_id}_chunk_{chunk_index}"
+    text: str
+    metadata: dict   # see below
+```
+Metadata (ChromaDB metadata values must be `str | int | float | bool` — no `None`, so missing values are omitted or stored as `-1`/`""`):
+```json
+{
+  "document_id": "3f1c9a2e-7b4d-4e0a-9c1f-2a8d5e6b7c90",
+  "filename": "employee_handbook.pdf",
+  "file_type": "pdf",
+  "page_number": 4,
+  "section_title": "",
+  "chunk_index": 12,
+  "char_count": 742
+}
+```
+
+**How it works internally — the recursive character splitting algorithm**
+```
+split(text, separators=["\n\n", "\n", ". ", " ", ""]):
+    if len(text) <= chunk_size: return [text]
+    sep = first separator that occurs in text
+    pieces = text.split(sep)                  # keep the separator attached
+    for each piece:
+        if len(piece) > chunk_size:
+            recurse on piece with the remaining (finer) separators
+    merge consecutive small pieces greedily into chunks ≤ chunk_size,
+    starting each new chunk with the last ~chunk_overlap characters
+    of the previous one (snapped to a word boundary)
+```
+So the splitter *prefers* to cut between paragraphs, then lines, then sentences, then words, and only as a last resort mid-word. Chunks never cross section (page) boundaries, so each chunk has exactly one page number. `chunk_index` is global within the document (0, 1, 2, …), giving stable, ordered IDs.
+
+Validation: `0 ≤ chunk_overlap < chunk_size`, `100 ≤ chunk_size ≤ 4000` (enforced by the settings schema).
+
+**Backend module/function**
+- `services/chunking_service.py::split_text(text, chunk_size, chunk_overlap) -> list[str]`
+- `services/chunking_service.py::chunk_sections(sections, document_id, filename, file_type, chunk_size, chunk_overlap) -> list[Chunk]`
+
+**Failure handling**
+Invalid settings are rejected at the API layer (`422`). If zero chunks are produced, the document fails with "No chunks produced".
+
+**Example** (`chunk_size=200, chunk_overlap=50` for readability)
+Text (310 chars): *"Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in advance via the HR portal. Managers approve requests within 3 working days."*
+- Chunk 0: `"Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over."`
+- Chunk 1: `"Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in advance via the HR portal. Managers approve requests within 3 working days."` ← starts with the overlap
+
+---
+
+### Phase 5 — Embedding Generation
+
+**What happens**
+Every chunk's text is converted into a 384-dimensional vector by `all-MiniLM-L6-v2`, in batches. Vectors are kept aligned with their chunks (same list order) for storage in Phase 6.
+
+**Why we need it**
+Computers can't compare *meaning* of strings directly. Embeddings place texts in a vector space where **similar meanings are close together**, so "How many vacation days do I get?" lands near "Employees are entitled to 25 days of paid annual leave" even though they share almost no words. That's what makes search *semantic* rather than keyword-based.
+
+**Technology**
+`sentence-transformers` (`SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")`), running locally on CPU (GPU if available). The model (~90 MB) downloads from Hugging Face on first use and is cached in `~/.cache/huggingface`.
+
+**Input**
+`list[str]` — chunk texts.
+
+**Output**
+`numpy.ndarray` of shape `(n_chunks, 384)`, dtype `float32`, each row L2-normalised (length 1).
+
+**How it works internally**
+1. **Tokenisation** — a WordPiece tokenizer splits text into sub-word tokens from a 30,522-token vocabulary and maps them to integer IDs, adding special tokens:
+   `"Employees are entitled to 25 days"` → `[CLS] employees are entitled to 25 days [SEP]` → `[101, 5126, 2024, 4709, 2000, 2423, 2420, 102]`.
+   Unknown words are split into pieces (`"unentitled"` → `un`, `##ent`, `##itled`). Input longer than **256 tokens is truncated**.
+2. **Transformer encoding** — MiniLM-L6 is a small BERT-style transformer: 6 layers, hidden size 384. Each layer uses *self-attention*, letting every token's representation incorporate information from all other tokens (so "bank" in "river bank" differs from "bank account"). Output: one 384-dim vector **per token**.
+3. **Mean pooling** — average the token vectors (ignoring padding via the attention mask) into **one** 384-dim vector for the whole text.
+4. **L2 normalisation** — divide by the vector's length so it has norm 1. After this, cosine similarity equals the plain dot product.
+5. **Batching** — `model.encode(texts, batch_size=32, normalize_embeddings=True, show_progress_bar=False)` processes 32 chunks at a time for speed.
+
+**What an embedding represents / dimensions**
+Each of the 384 numbers is a learned feature — not individually human-interpretable ("dimension 17 = vacation" is *not* how it works). Meaning is encoded in the *direction* of the whole vector. The model was trained (contrastive learning on ~1 billion sentence pairs) so that paraphrases point in similar directions. More dimensions can capture more nuance at higher storage/compute cost; 384 is a good speed/quality trade-off.
+
+**The model is loaded once** (lazy singleton on first use, warmed up at startup) — loading takes a few seconds and must not happen per request.
+
+**Backend module/function**
+- `services/embedding_service.py::get_embedding_model() -> SentenceTransformer` (cached)
+- `services/embedding_service.py::embed_texts(texts: list[str]) -> np.ndarray`
+- `services/embedding_service.py::embed_query(text: str) -> np.ndarray` (used in Phase 7)
+
+**Failure handling**
+| Failure | Handling |
+|---|---|
+| Model download fails (offline first run) | `EmbeddingError("Could not load embedding model ...")`; `/api/health` reports `embedding_model: "unavailable"`; document `failed`. |
+| Out of memory on huge docs | Batching bounds memory; error caught → document `failed`. |
+| Shape mismatch (n vectors ≠ n chunks) | Assertion → `EmbeddingError` (should never happen; guards against silent misalignment). |
+
+**Example**
+```python
+>>> v = embed_texts(["Employees are entitled to 25 days of paid annual leave per calendar year."])
+>>> v.shape
+(1, 384)
+>>> v[0][:8]
+array([ 0.0213, -0.0871,  0.0442,  0.0039, -0.0615,  0.0907, -0.0124,  0.0331], dtype=float32)
+>>> float(np.linalg.norm(v[0]))
+1.0
+```
+*(Values illustrative; real values are printed by the Phase F test script and recorded here.)*
+
+---
+
+### Phase 6 — Vector Database Storage
+
+**What happens**
+Chunks, their vectors, IDs and metadata are written to a persistent ChromaDB collection. The document's SQLite row is updated to `status="ready"` with `chunk_count`.
+
+**Why we need it**
+Re-embedding every document for every question would be far too slow. A vector database stores vectors durably and can find the nearest ones to a query vector quickly, even among millions, using an index.
+
+**Technology**
+ChromaDB `PersistentClient`.
+
+**Input**
+`list[Chunk]` and `np.ndarray (n, 384)`.
+
+**Output**
+Records in collection `documents`; returns the number stored.
+
+**How it works internally — key concepts**
+- **Client & persistence** — `chromadb.PersistentClient(path="backend/chroma_db")` stores data on disk (SQLite for metadata/documents + binary files for the HNSW index). Data survives restarts; deleting the folder resets everything.
+- **Collection** — like a table. Created once: 
+  ```python
+  client.get_or_create_collection(
+      name="documents",
+      metadata={"hnsw:space": "cosine"},   # distance function, fixed at creation
+      embedding_function=None,             # we supply vectors ourselves (D4)
+  )
+  ```
+  The distance function **cannot be changed after creation**; changing it requires recreating the collection and re-indexing.
+- **Record** — each record has four parts:
+  | Field | Our value |
+  |---|---|
+  | `id` | `"3f1c9a2e-..._chunk_12"` — unique, deterministic |
+  | `embedding` | 384 floats |
+  | `document` | the chunk text (Chroma's name for "the stored text") |
+  | `metadata` | `{document_id, filename, page_number, chunk_index, ...}` |
+- **Upsert** — `collection.upsert(ids, embeddings, documents, metadatas)` inserts new IDs and *replaces* existing ones. Because IDs are deterministic, re-processing a document overwrites its records instead of duplicating them. (When re-indexing with a different chunk size, the chunk count can shrink, so we first delete all records for that `document_id`, then upsert.) Large documents are written in batches (e.g. 500 records) to respect Chroma's max batch size.
+- **Metadata filtering** — `where={"document_id": {"$in": [...]}}` restricts a search to selected documents (used by the chat document filter) and `delete(where={"document_id": id})` removes all of one document's vectors.
+- **Index (HNSW)** — Chroma builds a *Hierarchical Navigable Small World* graph over the vectors: a multi-layer graph where each vector links to near neighbours. A search starts at the top (sparse) layer and greedily walks toward the query, descending layers, which finds the approximately-nearest neighbours in roughly logarithmic time instead of comparing against every vector. It is *approximate* (ANN) — extremely accurate in practice, and for small collections effectively exact.
+
+**Backend module/function**
+- `services/vector_store_service.py::get_collection()`
+- `add_chunks(chunks, embeddings) -> int`
+- `delete_document_chunks(document_id) -> None`
+- `get_document_chunks(document_id) -> list[ChunkRecord]` (for the chunk inspector)
+- `count() -> int` (dashboard "total indexed chunks")
+- `services/document_service.py::process_document()` — orchestrates Phases 2→6 and status updates.
+
+**Failure handling**
+Chroma errors are wrapped in `VectorStoreError`; the document is marked `failed`; any partial records for that `document_id` are deleted so the store never contains half a document. `/api/health` checks the collection is reachable.
+
+**Deleting a document** (`DELETE /api/documents/{id}`) removes, in order: Chroma records → stored file → SQLite row. If Chroma deletion fails, the SQLite row is kept so the user can retry (no orphaned vectors).
+
+**Example** — one stored record as returned by `collection.get(ids=[...], include=["documents","metadatas","embeddings"])`:
+```json
+{
+  "id": "3f1c9a2e-7b4d-4e0a-9c1f-2a8d5e6b7c90_chunk_12",
+  "document": "Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over.",
+  "metadata": {
+    "document_id": "3f1c9a2e-7b4d-4e0a-9c1f-2a8d5e6b7c90",
+    "filename": "employee_handbook.pdf",
+    "file_type": "pdf",
+    "page_number": 4,
+    "section_title": "",
+    "chunk_index": 12,
+    "char_count": 131
+  },
+  "embedding": [0.0213, -0.0871, 0.0442, "... 381 more ..."]
+}
+```
+
+---
+
+### Phase 7 — User Query Processing
+
+**What happens**
+The user types a question in the chat (optionally restricting it to selected documents). The backend builds a **retrieval query** and converts it into a vector with the *same* embedding model used for the chunks.
+
+**Why the same model must be used**
+Each embedding model defines its own vector space: its own meaning for each of its dimensions, even its own number of dimensions. A vector from model A compared with a vector from model B is like comparing GPS coordinates with a street address — the numbers are not on the same map, so similarity scores are meaningless (or the dimensions don't even match, e.g. 384 vs 1536). We therefore:
+- load the model from one config value (`EMBEDDING_MODEL_NAME`),
+- store the model name in each collection's metadata,
+- refuse to query (with a clear error) if the configured model differs from the one the collection was built with.
+
+**Technology**
+`embedding_service.embed_query()` (same SentenceTransformer instance).
+
+**Input**
+```json
+{ "question": "How many vacation days can I carry over?", "conversation_id": "c7...", "document_ids": ["3f1c..."] }
+```
+
+**Output**
+A query vector `np.ndarray (384,)`, normalised.
+
+**How it works internally**
+1. Validate: non-empty after trimming, ≤ 2,000 characters.
+2. Build the retrieval query. For a first question it's the question itself. For a follow-up (Phase 12), short questions like *"What about sick leave?"* lack context, so we prepend the previous user question: `"How many vacation days can I carry over? What about sick leave?"`.
+3. `embed_query(retrieval_query)` → tokenise → encode → mean-pool → normalise, identical to Phase 5.
+
+**Backend module/function**
+- `api/routes/chat.py::ask_question()`
+- `services/chat_service.py::answer_question()` → `build_retrieval_query()`
+- `services/embedding_service.py::embed_query()`
+
+**Failure handling**
+Empty/too long question → `422`. No ready documents → `400` "Upload and process at least one document first." Embedding failure → `503`.
+
+**Example**
+`"How many vacation days can I carry over?"` → `[0.0198, -0.0790, 0.0511, ...]` (384 floats).
+
+---
+
+### Phase 8 — Similarity Search and Retrieval
+
+**What happens**
+ChromaDB finds the stored chunk vectors closest to the query vector (top K), returns their cosine **distances**; we convert them into **similarity scores**, drop anything below the threshold, and return chunks with their source metadata.
+
+**Why we need it**
+This is the "R" in RAG: selecting the small amount of evidence the LLM should read.
+
+**Technology**
+ChromaDB `collection.query()` (HNSW + cosine), our `retrieval_service`, NumPy (verification).
+
+**Input**
+Query vector, `top_k` (default **5**, range 1–20), `similarity_threshold` (default **0.30**, range 0–1), optional `document_ids` filter.
+
+**Output**
+```python
+@dataclass
+class RetrievedChunk:
+    chunk_id: str
+    text: str
+    similarity: float      # 0..1 (higher = more similar)
+    distance: float        # raw Chroma cosine distance (lower = more similar)
+    document_id: str
+    filename: str
+    page_number: int | None
+    chunk_index: int
+```
+
+**Cosine similarity — mathematically**
+
+For vectors **A** and **B**:
+
+$$\text{cosine\_similarity}(A,B) = \frac{A \cdot B}{\lVert A\rVert \, \lVert B\rVert} = \frac{\sum_{i=1}^{n} A_i B_i}{\sqrt{\sum A_i^2}\,\sqrt{\sum B_i^2}}$$
+
+It is the cosine of the angle between the vectors: it measures *direction* (meaning), ignoring *length*.
+- `1.0` → same direction (same meaning)
+- `0.0` → perpendicular (unrelated)
+- `−1.0` → opposite directions (rare for sentence embeddings; in practice scores mostly fall between ~−0.1 and 1)
+
+**Worked example (3 dimensions instead of 384):**
+```
+query  q = [0.6, 0.8, 0.0]
+chunk  a = [0.5, 0.7, 0.1]    (leave policy)
+chunk  b = [0.0, 0.2, 0.9]    (parking policy)
+
+q·a = 0.6·0.5 + 0.8·0.7 + 0·0.1 = 0.86
+‖q‖ = √(0.36+0.64) = 1.0 ;  ‖a‖ = √(0.25+0.49+0.01) = 0.866
+cos(q,a) = 0.86 / (1.0 × 0.866) = 0.993   ← very similar
+
+q·b = 0 + 0.16 + 0 = 0.16 ;  ‖b‖ = √(0+0.04+0.81) = 0.922
+cos(q,b) = 0.16 / 0.922 = 0.174           ← not similar
+```
+Because our vectors are normalised (‖v‖ = 1), the formula reduces to a dot product — that's why normalisation in Phase 5 matters.
+
+Implemented explicitly in `utils/vector_math.py`:
+```python
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+```
+
+**Similarity vs distance — where cosine is actually calculated**
+- ChromaDB computes cosine **distance** *inside* its HNSW index during `collection.query()`, because indexes are built around "smaller = closer":
+  $$\text{cosine\_distance} = 1 - \text{cosine\_similarity}$$
+  Range 0 (identical) … 2 (opposite).
+- `retrieval_service` converts back: `similarity = 1 - distance`, which is what we show users and compare to the threshold.
+- `vector_math.cosine_similarity()` re-computes the score with NumPy on demand (inspection endpoint + unit test), proving the two agree to ~6 decimal places.
+
+**Threshold filtering**
+Top-K always returns K results — even if none are relevant (asking about "Mars rovers" against an HR handbook still returns the 5 *least-bad* chunks). The threshold removes chunks with `similarity < similarity_threshold`. If nothing passes, we skip the LLM's document context and answer *"I couldn't find information about that in your documents."* — cheaper and more honest. Typical MiniLM scores: strong match 0.55–0.85, related 0.35–0.55, unrelated < 0.25. The threshold is tunable in Settings, and the Chat UI shows every score so its effect is visible.
+
+**How it works internally**
+```python
+results = collection.query(
+    query_embeddings=[query_vector.tolist()],
+    n_results=top_k,
+    where={"document_id": {"$in": document_ids}} if document_ids else None,
+    include=["documents", "metadatas", "distances"],
+)
+# results["distances"][0] -> [0.21, 0.34, 0.58, ...]  (sorted ascending)
+```
+Then: convert to similarity → filter by threshold → map to `RetrievedChunk` → already sorted by similarity descending.
+
+**Backend module/function**
+- `services/vector_store_service.py::query(query_vector, top_k, document_ids)`
+- `services/retrieval_service.py::retrieve(query_vector, top_k, threshold, document_ids) -> list[RetrievedChunk]`
+- `utils/vector_math.py::cosine_similarity()`
+- `api/routes/evaluation.py::search_debug()` — `POST /api/evaluation/search`: returns raw retrieval results (Chroma distance, converted similarity, NumPy-recomputed similarity) without calling the LLM.
+
+**Failure handling**
+Chroma error → `VectorStoreError` → `503` "Search is temporarily unavailable". `top_k` greater than the number of stored chunks is clamped. Filter on documents that are not `ready` → those IDs are ignored.
+
+**Example result**
+```json
+[
+  { "chunk_id": "3f1c..._chunk_12", "similarity": 0.7814, "distance": 0.2186,
+    "filename": "employee_handbook.pdf", "page_number": 4, "chunk_index": 12,
+    "text": "Annual Leave\n\nEmployees are entitled to 25 days ... Unused days (max 5) may be carried over." },
+  { "chunk_id": "3f1c..._chunk_13", "similarity": 0.6120, "distance": 0.3880,
+    "filename": "employee_handbook.pdf", "page_number": 4, "chunk_index": 13,
+    "text": "Unused days (max 5) may be carried over. Requests must be submitted ..." },
+  { "chunk_id": "3f1c..._chunk_31", "similarity": 0.2410, "distance": 0.7590,
+    "filename": "employee_handbook.pdf", "page_number": 9, "chunk_index": 31,
+    "text": "Parking permits are issued ..." }   ← removed by threshold 0.30
+]
+```
+
+---
+
+### Phase 9 — Context Construction
+
+**What happens**
+The retrieved chunks are turned into one structured, labelled block of text — the **context** — that fits within a token budget, has no duplicates, and tells the LLM where each passage came from.
+
+**Why we need it**
+The LLM sees only one prompt string. How we format evidence affects whether it can cite sources, whether it gets confused by repeated text, and whether the request fits the model's context window (and cost).
+
+**Technology**
+Python + `tiktoken` (to count tokens the same way OpenAI does).
+
+**Input**
+`list[RetrievedChunk]` (sorted by similarity), `max_context_tokens` (default **3,000**).
+
+**Output**
+```python
+@dataclass
+class BuiltContext:
+    text: str                   # the formatted context block
+    sources: list[RetrievedChunk]  # the chunks actually included, numbered 1..n
+    token_count: int
+```
+
+**How it works internally**
+1. **Deduplicate** — because of chunk overlap, neighbouring chunks share text. We drop exact duplicate chunk IDs and any chunk whose text is ≥ 90 % contained in a higher-scoring chunk (simple token-set overlap ratio).
+2. **Budget** — iterate in similarity order, adding each chunk's token count; stop before exceeding `max_context_tokens`. The most relevant evidence is therefore never the part that gets cut. A single oversized chunk is truncated rather than skipped.
+3. **Label** — each included chunk gets a source number that the LLM will cite:
+   ```
+   [Source 1] employee_handbook.pdf — page 4
+   Annual Leave
+   Employees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over.
+
+   [Source 2] employee_handbook.pdf — page 4
+   Requests must be submitted at least two weeks in advance via the HR portal.
+   ```
+   For DOCX the label uses the section heading; for XLSX the sheet name; for PPTX "slide N".
+4. **Order** — sources stay in relevance order (most relevant first) so numbering matches the scores shown in the UI.
+
+**Why respect the context window?** The total prompt = system prompt + conversation history + context + question + room for the answer. If it exceeds the model's limit the API returns an error; even below the limit, more irrelevant text means higher cost, slower answers, and models attend less reliably to information buried in long contexts.
+
+**Backend module/function**
+- `services/context_service.py::build_context(chunks, max_context_tokens) -> BuiltContext`
+- `services/context_service.py::count_tokens(text) -> int`
+
+**Failure handling**
+Empty input → `BuiltContext(text="", sources=[])` and the chat service takes the "no relevant information" path. `tiktoken` unavailable for a model name → fall back to the `cl100k_base`/`o200k_base` encoding (or `len(text)/4` estimate).
+
+**Example**
+5 chunks retrieved → 1 dropped as duplicate (overlap) → 1 dropped by the threshold earlier → 3 sources, 412 tokens.
+
+---
+
+### Phase 10 — Prompt Engineering and LLM Generation
+
+**What happens**
+We send the LLM a carefully structured set of messages — instructions, recent conversation history, the context, and the question — and receive a natural-language answer with `[Source N]` citations.
+
+**Why we need it**
+Retrieved chunks are evidence, not an answer: they may be fragmented, repetitive, or only partly relevant. The LLM reads them, combines information across sources, and writes a direct, readable answer, while the prompt keeps it grounded in that evidence.
+
+**Retrieval vs generation**
+| | Retrieval (Phases 7–9) | Generation (Phase 10) |
+|---|---|---|
+| Question it answers | *Which passages are relevant?* | *What is the answer, written clearly?* |
+| Component | Embedding model + ChromaDB | LLM (OpenAI) |
+| Nature | Deterministic, math (vector similarity) | Probabilistic, language modelling |
+| Runs | Locally, ~10–50 ms | Remote API, ~1–5 s |
+| Typical failure | Misses the right chunk ("retrieval miss") | Misreads or ignores context ("hallucination") |
+| How we inspect it | Scores + retrieved chunks panel | Citations, evaluation |
+
+If retrieval misses, even a perfect LLM can't answer — which is why Phase 14 evaluates retrieval separately.
+
+**Technology**
+`openai` Python SDK, Chat Completions API; model from `OPENAI_MODEL` (default a small, inexpensive current model, e.g. `gpt-4o-mini`; any chat model works). Behind the `LLMProvider` interface (D6).
+
+**Input**
+System prompt, history (last N turns), context, question; `temperature` (default 0.2 — low for factual answers), `max_tokens` (default 800).
+
+**Output**
+```python
+@dataclass
+class LLMResult:
+    answer: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+```
+
+**The prompt**
+System message:
+```
+You are a document question-answering assistant.
+
+Rules:
+1. Answer ONLY using the information in the "Document context" provided in the user message.
+   Do not use outside knowledge.
+2. If the context does not contain the answer, reply exactly:
+   "I couldn't find this information in the provided documents."
+   You may then briefly mention what related information the documents do contain.
+3. Cite sources inline using their labels, e.g. [Source 1]. Every factual statement must have a citation.
+4. If sources disagree, say so and cite both.
+5. Be concise and well-structured. Use bullet points for lists.
+6. Conversation history is provided only to understand follow-up questions;
+   facts must still come from the document context.
+```
+User message (current turn):
+```
+Document context:
+"""
+[Source 1] employee_handbook.pdf — page 4
+...
+[Source 2] ...
+"""
+
+Question: How many vacation days can I carry over?
+```
+Message list sent to the API: `[system, ...last N history messages (user/assistant, text only — no old contexts), current user message]`.
+
+**Why these choices**: delimiting context with `"""` separates instructions from data (and reduces the chance that text inside a document is obeyed as an instruction — a basic *prompt-injection* mitigation); an exact fallback sentence makes "not found" detectable; low temperature reduces creativity; citation rule makes answers verifiable.
+
+**How it works internally**
+`OpenAIProvider.generate(messages)` → `client.chat.completions.create(model=..., messages=..., temperature=..., max_tokens=..., timeout=30)` → returns text + token usage. The OpenAI client retries transient errors (`max_retries=2`) with exponential backoff.
+
+**Backend module/function**
+- `services/llm_service.py::LLMProvider` (abstract: `generate(messages) -> LLMResult`, `is_configured() -> bool`)
+- `services/llm_service.py::OpenAIProvider`
+- `services/llm_service.py::get_llm_provider()` (selects by `LLM_PROVIDER`)
+- `services/chat_service.py::build_messages()`
+
+**Failure handling**
+| Failure | Handling |
+|---|---|
+| `OPENAI_API_KEY` missing | App still starts; upload/search work; chat returns `503` "LLM not configured — set OPENAI_API_KEY". Settings page shows status. |
+| `AuthenticationError` | `502` "LLM authentication failed — check your API key." |
+| `RateLimitError` | after SDK retries, `429` "LLM rate limit reached, try again shortly." |
+| `APITimeoutError` / `APIConnectionError` | `504` / `502` with a retry suggestion. |
+| Context too long (`BadRequestError`) | Shouldn't happen due to Phase 9 budget; logged; `400`. |
+
+On LLM failure the user's message is still saved, and the error is shown inline in the chat with a **Retry** button.
+
+**Example answer**
+> You can carry over a maximum of **5 unused vacation days** into the next calendar year [Source 1]. Leave requests must be submitted at least two weeks in advance via the HR portal [Source 2].
+
+---
+
+### Phase 11 — Response and Source Citations
+
+**What happens**
+The backend returns the answer, the sources that were included in the context, and retrieval details. The frontend renders the answer, citation chips, and an expandable panel with the exact retrieved excerpts and scores.
+
+**Why we need it**
+Trust and verifiability. Users (and interviewers) can see *why* the model said something, and spot when retrieval picked the wrong evidence.
+
+**Technology**
+Pydantic response schema; Next.js components `SourceCitations`, `RetrievedContextPanel`; `react-markdown`.
+
+**Input**
+`LLMResult` + `BuiltContext` + all retrieved chunks (including those filtered out, for inspection).
+
+**Output** — `POST /api/chat` response:
+```json
+{
+  "conversation_id": "c7a1e0d4-...",
+  "message": {
+    "id": "m_0b5e...",
+    "role": "assistant",
+    "content": "You can carry over a maximum of **5 unused vacation days** ... [Source 1] ...",
+    "created_at": "2026-12-01T10:20:11Z",
+    "sources": [
+      { "source_number": 1, "chunk_id": "3f1c..._chunk_12", "document_id": "3f1c...",
+        "filename": "employee_handbook.pdf", "page_number": 4, "similarity": 0.7814,
+        "excerpt": "Annual Leave\n\nEmployees are entitled to 25 days ..." },
+      { "source_number": 2, "chunk_id": "3f1c..._chunk_13", "...": "..." }
+    ],
+    "retrieval": {
+      "retrieval_query": "How many vacation days can I carry over?",
+      "top_k": 5, "similarity_threshold": 0.30,
+      "candidates_found": 5, "candidates_above_threshold": 3, "context_tokens": 412
+    },
+    "usage": { "model": "gpt-4o-mini", "prompt_tokens": 690, "completion_tokens": 58 }
+  }
+}
+```
+
+**How it works internally**
+`chat_service` assembles the response from the pieces above and persists the assistant message with its `sources` and `retrieval` JSON in SQLite, so reopening a conversation later shows the same evidence. In the UI, `[Source N]` markers in the text are rendered as clickable chips that scroll to and highlight the matching source card; each card shows filename, page, similarity bar and the excerpt, expandable to the full chunk.
+
+**Backend module/function**
+`services/chat_service.py::answer_question()` → `models/schemas.py::ChatResponse`, `SourceCitation`, `RetrievalInfo`.
+
+**Failure handling**
+If the model cites a source number that doesn't exist, the frontend renders it as plain text (no broken link). If there are no sources (not-found path), the citation area shows "No relevant passages found" plus the top candidates and their (low) scores for transparency.
+
+**Example**
+User clicks *[Source 1]* → the panel opens to `employee_handbook.pdf · page 4 · 78 % match` with the highlighted excerpt.
+
+---
+
+### Phase 12 — Conversation Management
+
+**What happens**
+Messages are grouped into **conversations**. Each question is answered with awareness of the recent turns in *its own* conversation, enabling follow-ups like "What about sick leave?". Conversations are listed, reopened, and deleted from the chat page.
+
+**Conversational context vs retrieved document context**
+| | Conversational context | Retrieved document context |
+|---|---|---|
+| What | Previous user questions and assistant answers in this conversation | Chunks from your documents relevant to *this* question |
+| Source | SQLite `messages` table | ChromaDB similarity search |
+| Purpose | Resolve references ("it", "that policy", "what about…") | Provide facts |
+| Allowed as factual evidence? | **No** — the system prompt says facts must come from document context | **Yes** |
+| Lifetime | Persisted per conversation | Rebuilt every question (old contexts are not re-sent) |
+
+**Why we need it**
+Natural conversations rely on earlier turns. Without history, "What about sick leave?" retrieves poorly and the LLM doesn't know what "what about" refers to.
+
+**Technology**
+SQLite (`conversations`, `messages`), Pydantic.
+
+**Input**
+`conversation_id` (optional — omitted for a new conversation), question.
+
+**Output**
+Answer within the conversation; `GET /api/chat/history` lists conversations; `GET /api/chat/{id}` returns all messages with sources.
+
+**How it works internally**
+1. No `conversation_id` → create a conversation; its title is the first question truncated to 60 chars.
+2. Load the last `CHAT_HISTORY_TURNS` (default 3 turns = 6 messages) *for this conversation ID only*.
+3. Build the retrieval query (Phase 7): current question + previous user question (simple, transparent query expansion). A future improvement is LLM-based *query condensation* ("rewrite this follow-up as a standalone question").
+4. Send history (text only) + new context + question to the LLM (Phase 10).
+5. Persist the user message and the assistant message (with sources).
+
+**Preventing leakage between sessions**
+- History is fetched with `WHERE conversation_id = ?` — there is no global or in-memory shared history.
+- The LLM provider is stateless per request; nothing is cached across conversations.
+- Past retrieved contexts are not re-sent, so a document filtered out in the current question can't leak in through old context.
+- The document filter is applied in the Chroma `where` clause on every question; deleted documents' chunks are gone from Chroma, and old messages citing them display "(document deleted)".
+- "Clear conversation" deletes the conversation and its messages (`DELETE /api/chat/{id}`); "New chat" starts a fresh ID.
+- (Multi-user isolation requires authentication — future work, D10.)
+
+**Backend module/function**
+- `services/chat_service.py::answer_question()`, `get_history()`, `build_retrieval_query()`
+- `db/repositories.py::ConversationRepository`, `MessageRepository`
+- `api/routes/chat.py::list_conversations()`, `get_conversation()`, `delete_conversation()`
+
+**Failure handling**
+Unknown `conversation_id` → `404`. History trimmed by token budget if long answers would overflow the context window.
+
+**Example**
+1. *"How many vacation days can I carry over?"* → "5 days [Source 1]."
+2. *"And how far in advance must I request leave?"* → retrieval query = both questions combined → "Two weeks, via the HR portal [Source 1]."
+
+---
+
+### Phase 13 — Error Handling and Observability
+
+**What happens**
+Every failure is caught at the right layer, converted into a consistent JSON error, logged with structured context, and shown to the user as a meaningful message.
+
+**Why we need it**
+RAG has many moving parts (files, parsers, a ML model, a database, an external API). Without clear errors and logs, "it doesn't work" is undebuggable.
+
+**Technology**
+Python `logging` with a JSON formatter, FastAPI exception handlers, request-ID middleware, frontend toast notifications (Sonner).
+
+**Input / Output**
+Exceptions → HTTP error response:
+```json
+{ "error": { "code": "EXTRACTION_FAILED", "message": "This PDF appears to be scanned (no text layer). OCR is not enabled.", "request_id": "a91f2c..." } }
+```
+
+**How it works internally**
+
+*Exception taxonomy* (`core/exceptions.py`), all subclasses of `AppError(code, message, status_code)`:
+| Exception | Code | HTTP |
+|---|---|---|
+| `UnsupportedFileError` | `UNSUPPORTED_FILE` | 415 |
+| `FileTooLargeError` | `FILE_TOO_LARGE` | 413 |
+| `DuplicateDocumentError` | `DUPLICATE_DOCUMENT` | 409 |
+| `DocumentNotFoundError` / `ConversationNotFoundError` | `NOT_FOUND` | 404 |
+| `ExtractionError` | `EXTRACTION_FAILED` | 422 (stored on document during background processing) |
+| `EmbeddingError` | `EMBEDDING_FAILED` | 503 |
+| `VectorStoreError` | `VECTOR_STORE_ERROR` | 503 |
+| `LLMNotConfiguredError` | `LLM_NOT_CONFIGURED` | 503 |
+| `LLMRateLimitError` | `LLM_RATE_LIMITED` | 429 |
+| `LLMProviderError` | `LLM_ERROR` | 502 |
+| any unexpected `Exception` | `INTERNAL_ERROR` | 500 (generic message; details only in logs) |
+
+Pydantic validation errors (`422`) are reformatted into the same envelope.
+
+*Background processing errors* can't be returned as HTTP responses (the request already finished), so `process_document()` wraps the pipeline in `try/except AppError`, sets `status="failed"` and `error_message`, cleans up partial vectors, and logs the traceback. The UI shows the message on the document row with a **Retry** (re-process) action.
+
+*Structured logging* — one JSON object per line:
+```json
+{"ts":"2026-12-01T10:15:04Z","level":"INFO","logger":"document_service","event":"document_processed",
+ "request_id":"a91f2c","document_id":"3f1c...","file_type":"pdf","pages":12,"chunks":38,
+ "extract_ms":120,"embed_ms":840,"store_ms":65}
+```
+Key events: `upload_received`, `upload_rejected`, `document_processed`, `document_failed`, `retrieval_completed` (top scores, counts, ms), `llm_call_completed` (model, tokens, ms), `llm_call_failed`. API keys and full document text are never logged. Log level from `LOG_LEVEL`.
+
+*Health* — `GET /api/health` reports each dependency: SQLite, Chroma (collection count), embedding model (loaded?), LLM (configured? — no paid API call).
+
+*Frontend* — `lib/api.ts` parses the error envelope and throws a typed `ApiError`; components show a friendly message per `code` (e.g. toast "This file type isn't supported"), inline errors in chat with Retry, a banner when the backend is unreachable, and an "LLM not configured" notice on the chat page.
+
+**Backend module/function**
+`core/exceptions.py`, `core/logging.py::configure_logging()`, `main.py::app_error_handler()`, `validation_error_handler()`, `unhandled_error_handler()`, `RequestIdMiddleware`.
+
+**Failure handling**
+This phase *is* the failure handling; additionally the logging setup itself never raises (falls back to plain text).
+
+**Example**
+User uploads `slides.ppt` (old format) → `415 UNSUPPORTED_FILE` → toast: "`.ppt` files aren't supported. Please save as `.pptx`." → log line `upload_rejected reason=extension ext=.ppt`.
+
+---
+
+### Phase 14 — Evaluation and Improvements
+
+**What happens**
+We measure retrieval quality with a small labelled evaluation set and standard metrics, expose tools to inspect what retrieval actually returns, and make the key knobs configurable so their effect can be measured.
+
+**Why we need it**
+"It seems to work" is not evidence. Changing chunk size from 800 to 400 might help or hurt — metrics tell us which. Measuring retrieval separately from generation tells us *which half* of RAG to fix.
+
+**Technology**
+NumPy/pure Python for metrics; JSON evaluation set; `evaluation_service`; Settings page.
+
+**Input**
+`evaluation/sample_eval_set.json`:
+```json
+[
+  { "question": "How many vacation days can be carried over?",
+    "relevant": [ { "filename": "employee_handbook.pdf", "page_number": 4 } ] },
+  { "question": "Who approves leave requests?",
+    "relevant": [ { "filename": "employee_handbook.pdf", "page_number": 4 } ] }
+]
+```
+Relevance is labelled at **page level** (more robust than chunk IDs, which change when chunk size changes). A retrieved chunk is relevant if its `(filename, page_number)` is in the list.
+
+**Output**
+```json
+{ "k": 5, "num_questions": 20, "precision_at_k": 0.42, "recall_at_k": 0.90, "mrr": 0.81,
+  "per_question": [ { "question": "...", "ranks_of_relevant": [1, 3], "precision": 0.4, "recall": 1.0, "reciprocal_rank": 1.0 } ] }
+```
+
+**How it works internally**
+For each question in the eval set: embed it → `retrieval_service.retrieve(top_k=K, threshold=0)` (threshold disabled so we measure ranking quality itself) → mark each result relevant/irrelevant → compute the metrics below → average across questions.
+
+**Metrics — definitions and worked example**
+
+Suppose for one question the top 5 results are `[✓, ✗, ✓, ✗, ✗]` and there are 3 relevant items in total.
+
+- **Precision@K** — of the K results, what fraction is relevant? `2 / 5 = 0.40`. High precision = little noise in the context.
+- **Recall@K** — of all relevant items, what fraction appears in the top K? `2 / 3 = 0.67`. High recall = the evidence is there for the LLM to use. For RAG, recall is usually the more important retrieval metric.
+- **MRR (Mean Reciprocal Rank)** — for each question, `1 / rank of the first relevant result` (0 if none), averaged over questions. Here the first ✓ is at rank 1 → `1.0`. If questions had first-relevant ranks 1, 3 and none: `MRR = (1 + 1/3 + 0) / 3 = 0.44`. High MRR = the best evidence is near the top.
+
+Each metric is averaged over all questions.
+
+**Answer evaluation (basic)**
+- *Not-found correctness*: include questions whose answer is deliberately not in the documents; check the answer contains the fallback sentence.
+- *Citation presence*: answer contains at least one valid `[Source N]`.
+- *Manual review*: a script prints question / answer / sources side by side for human grading. (LLM-as-judge faithfulness scoring is future work.)
+
+**Inspection tools**
+- **Chunk viewer** — `GET /api/documents/{id}/chunks`: every chunk with index, page, char count, text (Documents page → "View chunks").
+- **Search debug** — `POST /api/evaluation/search`: raw retrieval results with Chroma distance, similarity, and NumPy-recomputed similarity — no LLM call.
+- **Retrieved context panel** in chat, including candidates below the threshold (greyed out).
+
+**Configurable knobs** (Settings page, persisted): `chunk_size`, `chunk_overlap`, `top_k`, `similarity_threshold`, `max_context_tokens`, `chat_history_turns`. Chunk settings apply on next ingestion / re-index.
+
+**Backend module/function**
+- `services/evaluation_service.py::precision_at_k()`, `recall_at_k()`, `reciprocal_rank()`, `evaluate_retrieval(eval_set, k) -> EvaluationReport`
+- `api/routes/evaluation.py` — `POST /api/evaluation/run`, `POST /api/evaluation/search`
+- CLI: `python -m app.services.evaluation_service --k 5`
+
+**Failure handling**
+Eval set file missing/invalid → `400` with a schema message. Questions referencing documents not uploaded are reported as `skipped`.
+
+**Example**
+Baseline with `chunk_size=800`: Recall@5 = 0.90, MRR = 0.81. Experiment with `chunk_size=400`: Recall@5 = 0.85, MRR = 0.86. Smaller chunks put the best passage higher (MRR ↑) but split some answers across chunks (recall ↓). Results like these get recorded in this file during Phase L. *(Numbers illustrative.)*
+
+**Future improvements**
+| Improvement | What it adds |
+|---|---|
+| **Hybrid search** | Combine vector search with keyword search (BM25) and merge with Reciprocal Rank Fusion — catches exact terms (IDs, names, codes) embeddings miss. |
+| **Reranking** | Retrieve top 20 with vectors, re-score with a cross-encoder (e.g. `ms-marco-MiniLM-L-6-v2`) that reads query+chunk together, keep the best 5. Big precision gains. |
+| **OCR** | Tesseract / PyMuPDF OCR for scanned PDFs and images. |
+| **Streaming** | Server-Sent Events so answers appear token by token. |
+| **Background job queue** | Celery/RQ/Arq + Redis for durable, scalable ingestion. |
+| **Query condensation** | LLM rewrites follow-ups into standalone questions before retrieval. |
+| **Better embedding models** | e.g. `bge-small-en-v1.5`, multilingual models, or hosted embeddings; requires re-indexing. |
+| **Semantic / structure-aware chunking** | Split by headings, tables kept whole, sentence-embedding breakpoints. |
+| **Authentication & multi-tenancy** | Per-user documents and conversations. |
+| **LLM-as-judge evaluation** | Automatic faithfulness / answer-relevance scoring. |
+| **Additional providers** | Anthropic Claude, local models via Ollama — new `LLMProvider` subclasses. |
+| **Deployment** | Docker Compose (backend, frontend), volume-mounted storage. |
+
+---
+
+## 8. API Reference
+
+Base URL: `http://localhost:8000/api`. All responses are JSON. Errors use the envelope in Phase 13. Interactive docs: `http://localhost:8000/docs`.
+
+### Documents
+| Method & path | Description | Request | Response |
+|---|---|---|---|
+| `POST /documents/upload` | Upload one file; processing starts in background | `multipart/form-data`, field `file` | `201` `DocumentResponse` (`status: "processing"`) |
+| `GET /documents` | List all documents (newest first) | — | `DocumentResponse[]` |
+| `GET /documents/{document_id}` | One document with status/error | — | `DocumentResponse` |
+| `DELETE /documents/{document_id}` | Delete vectors, file and record | — | `204` |
+| `GET /documents/{document_id}/chunks` | Inspect stored chunks | `?limit=&offset=` | `ChunkListResponse` |
+| `POST /documents/{document_id}/reprocess` | Re-extract/re-chunk/re-embed with current settings (also "Retry" for failed docs) | — | `202` `DocumentResponse` |
+| `GET /documents/stats` | Dashboard numbers | — | `{ total_documents, total_chunks, processing, failed, recent_activity[] }` |
+
+`DocumentResponse`:
+```json
+{ "id": "uuid", "filename": "employee_handbook.pdf", "file_type": "pdf", "size_bytes": 482133,
+  "status": "processing | ready | failed", "chunk_count": 38, "page_count": 12,
+  "error_message": null, "created_at": "...", "updated_at": "..." }
+```
+
+### Chat
+| Method & path | Description | Request | Response |
+|---|---|---|---|
+| `POST /chat` | Ask a question | `{ "question": str, "conversation_id": str \| null, "document_ids": str[] \| null }` | `ChatResponse` (Phase 11) |
+| `GET /chat/history` | List conversations | — | `[{ id, title, message_count, created_at, updated_at }]` |
+| `GET /chat/{conversation_id}` | Full conversation | — | `{ id, title, messages: MessageResponse[] }` |
+| `DELETE /chat/{conversation_id}` | Clear/delete a conversation | — | `204` |
+| `GET /chat/suggestions` | Suggested questions | `?document_ids=` | `{ "suggestions": str[] }` |
+
+Suggested questions are generated once per document at the end of processing (one cheap LLM call over the first chunks, stored on the document); if the LLM is not configured, generic suggestions are derived from section titles/filenames.
+
+### Settings
+| Method & path | Description |
+|---|---|
+| `GET /settings` | `{ retrieval: { chunk_size, chunk_overlap, top_k, similarity_threshold, max_context_tokens, chat_history_turns }, embedding: { model_name, dimensions, max_seq_length, device }, llm: { provider, model, configured } }` |
+| `PUT /settings` | Partial update of `retrieval` fields; validated (`chunk_overlap < chunk_size`, `1 ≤ top_k ≤ 20`, `0 ≤ threshold ≤ 1`, ...). Returns the full settings. |
+| `POST /settings/reset` | Restore `.env` defaults. |
+
+### Evaluation
+| Method & path | Description |
+|---|---|
+| `POST /evaluation/search` | `{ query, top_k?, document_ids? }` → raw retrieval with distance, similarity, NumPy similarity |
+| `POST /evaluation/run` | `{ k? }` → `EvaluationReport` using `evaluation/sample_eval_set.json` |
+
+### Health
+| `GET /health` | `{ "status": "ok \| degraded", "components": { "database": "ok", "vector_store": "ok", "embedding_model": "loaded", "llm": "configured \| not_configured" }, "version": "0.1.0" }` |
+|---|---|
+
+---
+
+## 9. Data Models
+
+### SQLite (`backend/data/app.db`)
+```sql
+CREATE TABLE documents (
+  id              TEXT PRIMARY KEY,            -- UUID4
+  filename        TEXT NOT NULL,               -- sanitised display name
+  stored_path     TEXT NOT NULL,               -- storage/{id}{ext}
+  file_type       TEXT NOT NULL,               -- pdf|docx|pptx|xlsx|txt
+  size_bytes      INTEGER NOT NULL,
+  content_hash    TEXT NOT NULL UNIQUE,        -- SHA-256 (duplicate detection)
+  status          TEXT NOT NULL,               -- processing|ready|failed
+  error_message   TEXT,
+  page_count      INTEGER,
+  chunk_count     INTEGER NOT NULL DEFAULT 0,
+  chunk_size      INTEGER,                     -- settings used at ingestion
+  chunk_overlap   INTEGER,
+  suggested_questions TEXT,                    -- JSON array
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE conversations (
+  id          TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE messages (
+  id               TEXT PRIMARY KEY,
+  conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  role             TEXT NOT NULL,              -- user|assistant
+  content          TEXT NOT NULL,
+  sources          TEXT,                       -- JSON array of SourceCitation
+  retrieval        TEXT,                       -- JSON RetrievalInfo
+  document_filter  TEXT,                       -- JSON array of document_ids used
+  error            TEXT,                       -- set if generation failed
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at);
+
+CREATE TABLE settings (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL                         -- JSON-encoded value
+);
+```
+`PRAGMA foreign_keys = ON` is set per connection. Timestamps are ISO-8601 UTC.
+
+### ChromaDB (`backend/chroma_db/`)
+- Collection `documents`, metadata `{"hnsw:space": "cosine", "embedding_model": "sentence-transformers/all-MiniLM-L6-v2", "dimensions": 384}`.
+- Record: `id = "{document_id}_chunk_{chunk_index}"`, `embedding` (384 floats), `document` (chunk text), `metadata` (see Phase 4).
+
+### Files (`backend/storage/`)
+`{document_id}{ext}` — original upload, kept for re-processing and deleted with the document.
+
+---
+
+## 10. Configuration
+
+`backend/.env.example` (copied to `.env`; `.env` is git-ignored):
+```dotenv
+# --- App ---
+APP_ENV=development
+LOG_LEVEL=INFO
+CORS_ORIGINS=http://localhost:3000
+
+# --- Paths ---
+STORAGE_DIR=./storage
+CHROMA_DIR=./chroma_db
+SQLITE_PATH=./data/app.db
+
+# --- Upload limits ---
+MAX_UPLOAD_SIZE_MB=25
+MAX_EXCEL_ROWS=5000
+
+# --- Chunking defaults (overridable at runtime via /api/settings) ---
+CHUNK_SIZE=800
+CHUNK_OVERLAP=150
+
+# --- Embeddings ---
+EMBEDDING_MODEL_NAME=sentence-transformers/all-MiniLM-L6-v2
+EMBEDDING_BATCH_SIZE=32
+EMBEDDING_DEVICE=cpu            # cpu | cuda | mps
+
+# --- Vector store ---
+CHROMA_COLLECTION_NAME=documents
+
+# --- Retrieval defaults ---
+TOP_K=5
+SIMILARITY_THRESHOLD=0.30
+MAX_CONTEXT_TOKENS=3000
+CHAT_HISTORY_TURNS=3
+
+# --- LLM ---
+LLM_PROVIDER=openai
+OPENAI_API_KEY=                  # never commit a real key
+OPENAI_MODEL=gpt-4o-mini
+LLM_TEMPERATURE=0.2
+LLM_MAX_TOKENS=800
+LLM_TIMEOUT_SECONDS=30
+```
+`frontend/.env.local.example`:
+```dotenv
+NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
+```
+`core/config.py` loads these with `pydantic-settings` into a typed, cached `Settings` object; invalid values fail fast at startup with a clear message.
+
+---
+
+## 11. Security
+
+| Concern | Mitigation |
+|---|---|
+| Secrets | API keys only in `.env` (git-ignored); `.env.example` has empty placeholders; keys never logged, never sent to the frontend (`/settings` returns only `configured: true/false`). |
+| Malicious file types | Extension allow-list **and** magic-byte/structure check; client MIME type not trusted. |
+| Oversized uploads / DoS | Streaming size limit; Excel row cap; per-file processing in background. |
+| Path traversal | Files stored as `{uuid}{ext}` in a fixed directory; user filenames used only as display text; resolved path asserted to be inside `STORAGE_DIR`. |
+| Zip bombs (DOCX/PPTX/XLSX are ZIPs) | Check total uncompressed size of the archive entries before parsing (reject if > 10× the size limit). |
+| Prompt injection via document content | Context delimited and labelled as data; system prompt states rules; LLM has no tools or side effects, so the impact is limited to answer quality. Documented as a known RAG risk. |
+| XSS from LLM/document text | Frontend renders markdown with `react-markdown` (no raw HTML). |
+| CORS | Only `CORS_ORIGINS` allowed. |
+| SQL injection | Parameterised queries (`?` placeholders) only. |
+| Dependencies | Pinned versions in `requirements.txt` / `package-lock.json`. |
+| Error leakage | Unexpected errors return a generic message; stack traces only in server logs. |
+
+---
+
+## 12. Frontend Design
+
+**Visual style:** clean SaaS look — neutral (zinc/slate) palette with one accent colour, Inter/Geist typography, 8 px spacing scale, rounded-xl cards with subtle borders and soft shadows, light & dark themes via `next-themes` (toggle in the header, respects system preference). Fully responsive: sidebar collapses into a sheet menu on mobile.
+
+**Layout:** persistent left sidebar (Dashboard, Documents, AI Chat, Settings + backend health dot), top header with page title and theme toggle.
+
+| Page | Contents | Data |
+|---|---|---|
+| **Dashboard** `/` | 4 stat cards (Total documents, Indexed chunks, Processing, Failed); Recent activity list (uploads, processed, failed, conversations); Quick upload dropzone; "Start chatting" CTA | `GET /documents/stats`, `GET /chat/history` |
+| **Documents** `/documents` | Drag-and-drop zone (multi-file, per-file progress & validation errors); table: icon by type, name, size, uploaded, status badge (spinner for processing), chunk count, actions (View chunks sheet, Re-process/Retry, Delete with confirm dialog); search & status filter; empty state | `GET /documents` (polls every 2 s while any is processing), `POST /upload`, `DELETE`, `GET /{id}/chunks`, `POST /{id}/reprocess` |
+| **AI Chat** `/chat`, `/chat/[id]` | Left: conversation list (new chat, select, delete). Main: message list (user right, assistant left with markdown), citation chips, expandable "Retrieved context" panel with similarity bars and below-threshold candidates, document filter (multi-select of ready documents), suggested questions on empty conversation, input with Enter-to-send / Shift+Enter newline, typing indicator, inline errors with Retry, "Clear conversation", LLM-not-configured notice | `/chat`, `/chat/history`, `/chat/{id}`, `/chat/suggestions`, `/documents` |
+| **Settings** `/settings` | Retrieval form: sliders + numeric inputs for chunk size, overlap, top K, threshold, max context tokens, history turns, with help text explaining each; Save / Reset to defaults; note that chunk settings apply to new uploads + "re-process" hint. Embedding model card (name, 384 dims, max seq length, device). LLM card (provider, model, configured ✓/✗). | `GET/PUT /settings`, `POST /settings/reset`, `GET /health` |
+
+**Rule:** every visible button has a working implementation; no placeholder links.
+
+**Data fetching:** small custom hooks over a typed `fetch` client (`lib/api.ts`) — no extra state library needed at this scale. Loading skeletons for lists/cards, spinners for actions, toasts for success/error.
+
+---
+
+## 13. Testing Strategy
+
+| Layer | What we test | How |
+|---|---|---|
+| `file_validation` | Allowed/blocked extensions, magic bytes, size limit, filename sanitisation, path traversal attempts | pytest, tiny byte fixtures |
+| `extraction_service` | Each format returns expected sections & page numbers; encrypted/corrupt/scanned → `ExtractionError` | Fixture files generated in `conftest.py` (PyMuPDF/python-docx/python-pptx/openpyxl can *create* files) |
+| `preprocessing_service` | Each cleaning rule (ligatures, hyphenation, whitespace, paragraph preservation) | Table-driven tests |
+| `chunking_service` | Max size respected, overlap present, separator preference, metadata, invalid params | Pure-function tests |
+| `embedding_service` | Shape (n, 384), normalised, similar sentences score higher than unrelated | Real model (marked `slow`) |
+| `vector_math` | Cosine on known vectors (the Phase 8 worked example) | Exact values |
+| `vector_store_service` + `retrieval_service` | Upsert → query → delete roundtrip; Chroma distance ≈ 1 − NumPy cosine; threshold & document filter | Temporary Chroma dir |
+| `context_service` | Dedup, token budget, labels | Pure-function tests |
+| `chat_service` | Message building, history isolation between conversations, not-found path, LLM errors mapped | Fake `LLMProvider` |
+| `evaluation_service` | Precision@K / Recall@K / MRR on the worked examples | Exact values |
+| API | Upload → poll → ready → chat → delete happy path; error envelopes | `TestClient`, fake embedder + fake LLM for speed |
+
+Commands: `pytest` (fast suite), `pytest -m slow` (real model). Frontend: `npm run lint` and `npm run build` (type check) as the quality gate.
+
+---
+
+## 14. End-to-End Walkthrough
+
+1. **Upload** — user drops `employee_handbook.pdf` on the Documents page → `POST /api/documents/upload` → `file_validation` passes → saved to `storage/3f1c….pdf` → `documents` row `processing` → `201` returned; table shows a spinner.
+2. **Extract** (background) — `extraction_service` → 12 page sections.
+3. **Clean** — `preprocessing_service` → 12 cleaned sections (0 empty).
+4. **Chunk** — `chunking_service` (800/150) → 38 chunks, IDs `3f1c…_chunk_0 … _chunk_37`, each with page numbers.
+5. **Embed** — `embedding_service` → array `(38, 384)` in ~0.8 s on CPU.
+6. **Store** — `vector_store_service.add_chunks` upserts 38 records → row updated `ready, chunk_count=38` → next poll shows a green "Ready · 38 chunks" badge.
+7. **Ask** — on Chat, user asks *"How many vacation days can I carry over?"* → `POST /api/chat` → new conversation → `embed_query` → 384-dim vector.
+8. **Retrieve** — Chroma HNSW cosine search → 5 candidates, distances `[0.22, 0.39, 0.52, 0.71, 0.76]` → similarities `[0.78, 0.61, 0.48, 0.29, 0.24]` → threshold 0.30 keeps 3.
+9. **Context** — `context_service` drops 1 overlapping duplicate → 2 sources, 290 tokens, labelled `[Source 1] employee_handbook.pdf — page 4` ….
+10. **Generate** — `OpenAIProvider.generate` with system prompt + context + question → *"You can carry over a maximum of 5 unused vacation days [Source 1]…"*.
+11. **Respond** — `ChatResponse` with answer, 2 sources, retrieval info and token usage; both messages saved to SQLite; UI renders citation chips and the retrieved-context panel showing 78 % and 61 % matches.
+12. **Follow-up** — *"How far in advance must I request it?"* → retrieval query includes the previous question → answer cites page 4 again.
+13. **Delete** — user deletes the document → Chroma records, file and row removed → dashboard counts update; old chat messages show the citation as "(document deleted)".
+
+---
+
+## 15. Development Roadmap
+
+Each phase ends with: explanation of what was built and how it works, key files/functions, commands to run and test, expected output, and updates to this file.
+
+| Phase | Deliverable | Done when |
+|---|---|---|
+| **A** Documentation & architecture | `project.md` | Reviewed and approved ✅ (awaiting approval) |
+| **B** Backend setup & configuration | `backend/` skeleton, `requirements.txt`, `.env.example`, `core/config.py`, `core/logging.py`, `core/exceptions.py`, `db/database.py`, `main.py`, `GET /api/health`, `.gitignore`, pytest setup | `uvicorn app.main:app --reload` starts; `/api/health` returns JSON; `/docs` renders; `pytest` passes |
+| **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
+| **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | Each format extracts expected sections; scanned-PDF detection; tests pass |
+| **E** Chunking | `chunking_service.py`, chunk inspection script | Chunks respect size/overlap with metadata; tests pass |
+| **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | `(n, 384)` normalised output; similar sentences score higher |
+| **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | Upload → `ready` with chunk count; data survives restart; delete removes vectors |
+| **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
+| **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | Grounded answer with `[Source N]` for a real question; not-found path; error mapping |
+| **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | Multi-turn conversation via API with sources persisted; isolation test passes |
+| **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | Full flow works in the browser in light & dark mode; `npm run build` passes |
+| **L** Testing & evaluation | Remaining unit/API tests, `evaluation_service.py`, sample eval set, `/api/evaluation/run` | Test suite green; metrics report produced and documented |
+| **M** Final docs & deployment prep | README (setup, screenshots, architecture), final `project.md` pass, run scripts, optional Docker Compose | Fresh clone → running app by following README |
