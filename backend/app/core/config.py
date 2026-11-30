@@ -1,0 +1,114 @@
+"""
+Application configuration.
+
+All settings come from environment variables (or `backend/.env`), parsed and
+validated by pydantic-settings into one typed `Settings` object. Benefits:
+
+- No secrets in code: the OpenAI key is read from the environment only.
+- Fail fast: a typo like `TOP_K=five` stops the app at startup with a clear
+  message instead of failing later in the middle of a request.
+- One source of truth: every module receives the same `Settings` instance.
+
+Environment variable names are case-insensitive matches of the field names
+(`CHUNK_SIZE` -> `chunk_size`).
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# backend/ directory (this file is backend/app/core/config.py).
+# Relative paths in settings are resolved against it, so the app behaves the
+# same no matter which directory `uvicorn` is started from.
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=BACKEND_DIR / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",  # unknown variables in .env are ignored, not errors
+    )
+
+    # --- App ---
+    app_env: Literal["development", "test", "production"] = "development"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_format: Literal["json", "text"] = "json"
+    # Comma-separated list, e.g. "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins: str = "http://localhost:3000"
+
+    # --- Paths ---
+    storage_dir: Path = Path("storage")
+    chroma_dir: Path = Path("chroma_db")
+    sqlite_path: Path = Path("data/app.db")
+
+    # --- Upload limits ---
+    max_upload_size_mb: int = Field(default=25, ge=1, le=500)
+    max_excel_rows: int = Field(default=5000, ge=1)
+
+    # --- Chunking defaults ---
+    chunk_size: int = Field(default=800, ge=100, le=4000)
+    chunk_overlap: int = Field(default=150, ge=0)
+
+    # --- Embeddings ---
+    embedding_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    embedding_batch_size: int = Field(default=32, ge=1, le=512)
+    embedding_device: Literal["cpu", "cuda", "mps"] = "cpu"
+
+    # --- Vector store ---
+    chroma_collection_name: str = "documents"
+
+    # --- Retrieval defaults ---
+    top_k: int = Field(default=5, ge=1, le=20)
+    similarity_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
+    max_context_tokens: int = Field(default=3000, ge=500, le=100_000)
+    chat_history_turns: int = Field(default=3, ge=0, le=20)
+
+    # --- LLM ---
+    llm_provider: Literal["openai"] = "openai"
+    # SecretStr hides the value in logs/repr: str(settings) shows '**********'.
+    openai_api_key: SecretStr = SecretStr("")
+    openai_model: str = "gpt-4o-mini"
+    llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    llm_max_tokens: int = Field(default=800, ge=1)
+    llm_timeout_seconds: float = Field(default=30, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_and_resolve(self) -> "Settings":
+        # Overlap must be smaller than the chunk, otherwise the splitter could
+        # never move forward (every new chunk would start where the last one did).
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                f"CHUNK_OVERLAP ({self.chunk_overlap}) must be smaller than "
+                f"CHUNK_SIZE ({self.chunk_size})"
+            )
+        # Make relative paths absolute, anchored at backend/.
+        for name in ("storage_dir", "chroma_dir", "sqlite_path"):
+            path: Path = getattr(self, name)
+            if not path.is_absolute():
+                setattr(self, name, (BACKEND_DIR / path).resolve())
+        return self
+
+    # --- Derived values -----------------------------------------------------
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def llm_configured(self) -> bool:
+        """True when an API key is present. We never send a test request just to check."""
+        return bool(self.openai_api_key.get_secret_value().strip())
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Load settings once per process and reuse them (reading .env on every call is wasteful)."""
+    return Settings()

@@ -1,0 +1,36 @@
+# ---------------------------------------------------------------------------
+# Backend dependencies — exact pins for reproducible installs.
+#
+# CPU-only PyTorch: install it FIRST from the PyTorch CPU index, otherwise pip
+# downloads the multi-GB CUDA build as a dependency of sentence-transformers:
+#   pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+# ---------------------------------------------------------------------------
+
+# --- Web framework (Phase B) ---
+fastapi==0.163.1
+uvicorn[standard]==0.54.0
+pydantic==2.14.3
+pydantic-settings==2.16.3
+python-multipart==0.0.34          # multipart/form-data parsing for file uploads
+
+# --- Document processing (Phase D) ---
+pymupdf==2.1                      # PDF  (imported as `fitz` / `pymupdf`)
+python-docx==1.2.0                # DOCX
+python-pptx==1.0.2                # PPTX
+pandas==3.1.1                     # XLSX -> DataFrame
+openpyxl==3.1.5                   # XLSX engine used by pandas
+
+# --- Embeddings & vector store (Phases F–H) ---
+torch==2.15.0                     # see CPU-only note above
+sentence-transformers==6.3.0
+chromadb==1.5.9
+numpy==2.5.5
+
+# --- LLM (Phase I) ---
+openai==3.52.0
+tiktoken==0.14.0                  # token counting for the context budget
+
+# --- Testing ---
+pytest==9.2.0
+httpx==0.28.1                     # required by FastAPI's TestClient

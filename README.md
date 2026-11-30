@@ -1,7 +1,25 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase A (Documentation & Architecture) complete. No application code has been written yet.
+> **Status:** Phase B (Backend setup & configuration) complete. Next: Phase C (Document upload & validation).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
+
+## Quick Start (backend)
+
+Requirements: Python 3.12, and on Debian/Ubuntu the venv module: `sudo apt install python3.12-venv`.
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+# CPU-only PyTorch first, otherwise pip pulls the multi-GB CUDA build:
+pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+cp .env.example .env          # then set OPENAI_API_KEY (optional until Phase I)
+
+uvicorn app.main:app --reload # API on http://localhost:8000, docs at /docs
+pytest                        # run the test suite
+```
 
 ---
 
@@ -161,12 +179,12 @@ Exact versions are pinned in `backend/requirements.txt` and `frontend/package.js
 
 ```
 rag/
-├── project.md                      # This file — architecture & implementation guide
-├── README.md                       # Quick start, screenshots, feature summary (Phase M)
+├── README.md                       # This file — quick start, architecture & implementation guide
 ├── .gitignore                      # Ignores .env, storage/, chroma_db/, node_modules/, .venv/
 │
 ├── backend/
-│   ├── requirements.txt            # Pinned Python dependencies
+│   ├── requirements.txt            # Exact-pinned Python dependencies
+│   ├── pyproject.toml              # Tool configuration only (pytest)
 │   ├── .env.example                # All configuration variables, no secrets
 │   ├── app/
 │   │   ├── main.py                 # FastAPI app factory: CORS, routers, exception handlers, startup
@@ -1267,8 +1285,12 @@ Suggested questions are generated once per document at the end of processing (on
 | `POST /evaluation/run` | `{ k? }` → `EvaluationReport` using `evaluation/sample_eval_set.json` |
 
 ### Health
-| `GET /health` | `{ "status": "ok \| degraded", "components": { "database": "ok", "vector_store": "ok", "embedding_model": "loaded", "llm": "configured \| not_configured" }, "version": "0.1.0" }` |
+| `GET /health` | `{ "status": "ok \| degraded", "version": "0.1.0", "environment": "development", "components": { "database": "ok \| error", "llm": "configured \| not_configured" } }` |
 |---|---|
+
+`vector_store` and `embedding_model` components are added to the health response in Phases F/G. A missing LLM key does not make the status `degraded` (uploads and search still work); a broken database does.
+
+Every response carries an `X-Request-ID` header (a client-supplied one is reused if it matches `[A-Za-z0-9._-]{1,64}`); the same ID appears in the error envelope and in every log line for that request.
 
 ---
 
@@ -1337,6 +1359,7 @@ CREATE TABLE settings (
 # --- App ---
 APP_ENV=development
 LOG_LEVEL=INFO
+LOG_FORMAT=json                 # json | text (human-readable for local dev)
 CORS_ORIGINS=http://localhost:3000
 
 # --- Paths ---
@@ -1463,8 +1486,8 @@ Each phase ends with: explanation of what was built and how it works, key files/
 
 | Phase | Deliverable | Done when |
 |---|---|---|
-| **A** Documentation & architecture | `project.md` | Reviewed and approved ✅ (awaiting approval) |
-| **B** Backend setup & configuration | `backend/` skeleton, `requirements.txt`, `.env.example`, `core/config.py`, `core/logging.py`, `core/exceptions.py`, `db/database.py`, `main.py`, `GET /api/health`, `.gitignore`, pytest setup | `uvicorn app.main:app --reload` starts; `/api/health` returns JSON; `/docs` renders; `pytest` passes |
+| **A** Documentation & architecture | Architecture & implementation guide (originally `project.md`, now this README) | ✅ Approved |
+| **B** Backend setup & configuration | `backend/` skeleton, `requirements.txt`, `.env.example`, `core/config.py`, `core/logging.py`, `core/exceptions.py`, `db/database.py`, `main.py`, `GET /api/health`, `.gitignore`, pytest setup | ✅ `uvicorn app.main:app --reload` starts; `/api/health` returns JSON; `/docs` renders; `pytest` passes |
 | **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
 | **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | Each format extracts expected sections; scanned-PDF detection; tests pass |
 | **E** Chunking | `chunking_service.py`, chunk inspection script | Chunks respect size/overlap with metadata; tests pass |
@@ -1475,4 +1498,4 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | Multi-turn conversation via API with sources persisted; isolation test passes |
 | **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | Full flow works in the browser in light & dark mode; `npm run build` passes |
 | **L** Testing & evaluation | Remaining unit/API tests, `evaluation_service.py`, sample eval set, `/api/evaluation/run` | Test suite green; metrics report produced and documented |
-| **M** Final docs & deployment prep | README (setup, screenshots, architecture), final `project.md` pass, run scripts, optional Docker Compose | Fresh clone → running app by following README |
+| **M** Final docs & deployment prep | README polish (screenshots, final pass over this guide), run scripts, optional Docker Compose | Fresh clone → running app by following README |

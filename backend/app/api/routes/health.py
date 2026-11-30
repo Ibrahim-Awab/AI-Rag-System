@@ -1,0 +1,29 @@
+"""Health check: is the API up, and are its dependencies usable?"""
+
+from fastapi import APIRouter
+
+from app import __version__
+from app.api.dependencies import SettingsDep
+from app.db.database import check_db
+from app.models.schemas import HealthResponse
+
+router = APIRouter(tags=["health"])
+
+
+@router.get("/health", response_model=HealthResponse)
+def health(settings: SettingsDep) -> HealthResponse:
+    components = {
+        "database": "ok" if check_db(settings.sqlite_path) else "error",
+        # We only check that a key is present; calling OpenAI here would cost
+        # money and add latency to a request the frontend polls.
+        "llm": "configured" if settings.llm_configured else "not_configured",
+    }
+    # A missing LLM key does not make the system unhealthy (uploads and search
+    # still work), but a broken database does.
+    status = "degraded" if "error" in components.values() else "ok"
+    return HealthResponse(
+        status=status,
+        version=__version__,
+        environment=settings.app_env,
+        components=components,
+    )
