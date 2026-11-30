@@ -35,7 +35,18 @@ def test_background_processing_ends_in_a_final_status(client):
     # TestClient runs background tasks before returning, so processing is done.
     doc = client.get(f"/api/documents/{doc_id}").json()
     assert doc["status"] == "failed"
-    assert "Phase D" in doc["error_message"]  # until extraction is implemented
+    assert "Phase E" in doc["error_message"]  # extraction worked; chunking is not implemented yet
+
+
+def test_unreadable_document_fails_with_extraction_error(client):
+    # Valid PDF signature, but every page is blank -> treated as a scanned PDF.
+    import pymupdf
+    blank = pymupdf.open()
+    blank.new_page()
+    doc_id = upload(client, "scan.pdf", blank.tobytes()).json()["id"]
+    doc = client.get(f"/api/documents/{doc_id}").json()
+    assert doc["status"] == "failed"
+    assert "scanned" in doc["error_message"]
 
 
 def test_internal_fields_are_not_exposed(client):

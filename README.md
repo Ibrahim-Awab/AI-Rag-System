@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase C (Document upload & validation) complete. Next: Phase D (Text extraction & preprocessing).
+> **Status:** Phase D (Text extraction & preprocessing) complete. Next: Phase E (Chunking).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -220,6 +220,8 @@ rag/
 │   │   └── utils/
 │   │       ├── file_validation.py  # Extension, magic-byte MIME, size, safe filenames
 │   │       └── vector_math.py      # NumPy cosine_similarity() for learning & verification
+│   ├── scripts/
+│   │   └── inspect_extraction.py   # Print raw vs cleaned text per section for any file
 │   ├── evaluation/
 │   │   └── sample_eval_set.json    # Hand-labelled questions → expected chunk/page IDs
 │   ├── storage/                    # Uploaded original files (git-ignored)
@@ -227,7 +229,7 @@ rag/
 │   ├── data/                       # SQLite database file app.db (git-ignored)
 │   └── tests/
 │       ├── conftest.py             # Fixtures: temp dirs, fake embedder, fake LLM
-│       ├── fixtures/               # Tiny sample.pdf/.docx/.pptx/.xlsx/.txt
+│       ├── sample_files.py         # Builds tiny real PDF/DOCX/PPTX/XLSX/TXT files in memory
 │       ├── test_file_validation.py
 │       ├── test_extraction_service.py
 │       ├── test_preprocessing_service.py
@@ -348,7 +350,7 @@ A multipart HTTP request with one file field (`file`). The frontend sends multip
 
 Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`. `process_document()` never raises: it is a background task, so there is no HTTP response left to report an error to — every outcome is recorded as a status instead. At startup, `recover_interrupted_documents()` marks documents still `processing` from a previous server run as `failed`.
 
-> **Phase C note:** the pipeline after upload is a stub that ends in `failed` with *"Text extraction is not implemented yet (coming in Phase D)"* — deliberately, so documents never sit in `processing` forever. Phases D–G replace it step by step.
+> **Current state:** extraction and cleaning run for real (and log a `text_extracted` event with page/section/character counts and timing); the pipeline then stops in `failed` with *"Chunking is not implemented yet (coming in Phase E)"* — deliberately, so documents never sit in `processing` forever. Phases E–G replace the stub step by step.
 
 **Backend module/function**
 - `api/routes/documents.py::upload_document()`
@@ -390,9 +392,14 @@ PyMuPDF (`fitz`), python-docx, python-pptx, pandas + openpyxl, Python's built-in
 ```python
 @dataclass
 class ExtractedSection:
-    text: str               # raw text of this page/slide/sheet/section
-    page_number: int | None # 1-based PDF page or PPTX slide number
-    section_title: str | None  # e.g. sheet name, slide title, DOCX heading
+    text: str                        # raw text of this page/slide/sheet/section
+    page_number: int | None = None   # 1-based PDF page or PPTX slide number
+    section_title: str | None = None # DOCX heading / PPTX slide title / XLSX sheet name
+
+@dataclass
+class ExtractionResult:
+    sections: list[ExtractedSection]
+    page_count: int | None           # pages (PDF), slides (PPTX), sheets (XLSX); None for DOCX/TXT
 ```
 ```python
 [
@@ -406,11 +413,11 @@ class ExtractedSection:
 
 | Format | Library call | Section = | Notes |
 |---|---|---|---|
-| PDF | `fitz.open(path)`; for each `page`: `page.get_text("text", sort=True)` | Page | `sort=True` orders text blocks top-to-bottom, left-to-right, which helps multi-column layouts. |
-| DOCX | `docx.Document(path)`; iterate `doc.paragraphs` and `doc.tables` | Heading-delimited block | DOCX has no reliable "pages" (page breaks are computed by Word at render time), so we split at `Heading 1/2` styles and record the heading as `section_title`. Tables are serialised row by row as `cell | cell | cell`. `page_number` = `None`. |
-| PPTX | `pptx.Presentation(path)`; for each slide: each `shape.has_text_frame` → paragraphs; tables; `slide.notes_slide` | Slide | Slide title becomes `section_title`; speaker notes appended under "Notes:". |
-| XLSX | `pd.read_excel(path, sheet_name=None, engine="openpyxl")` → `dict[sheet_name, DataFrame]` | Sheet | Each row is serialised as `"Column A: value; Column B: value"` so the *meaning* (header ↔ value) survives embedding. Empty rows/columns dropped. Very large sheets are capped by `MAX_EXCEL_ROWS` (default 5,000) with a warning. |
-| TXT | `path.read_bytes().decode("utf-8")`, fallback `cp1252`, then `latin-1` | Whole file (one section) | Chunking (Phase 4) handles splitting. |
+| PDF | `pymupdf.open(path)`; for each `page`: `page.get_text("text", sort=True)` | Page | `sort=True` orders text blocks top-to-bottom, left-to-right, which helps multi-column layouts. |
+| DOCX | `docx.Document(path)`; `document.iter_inner_content()` yields paragraphs **and** tables in document order | Heading-delimited block | DOCX has no reliable "pages" (page breaks are computed by Word at render time), so a new section starts at every `Title`, `Heading 1` or `Heading 2` paragraph (deeper headings stay inside their section) and the heading becomes `section_title`; the heading text is also kept as the first line of the section. Paragraphs are joined with blank lines so Phase 3 keeps them apart. Tables are serialised row by row as `cell \| cell \| cell`; python-docx repeats merged cells once per spanned column, so consecutive duplicates are dropped. `page_number` = `None`. |
+| PPTX | `pptx.Presentation(path)`; for each slide: text frames (one line per bullet), tables, **grouped shapes recursively**, `slide.notes_slide` | Slide | Slide title becomes `section_title`; speaker notes appended as "Notes: …" (they often hold the real explanation behind terse bullets). |
+| XLSX | `pd.read_excel(path, sheet_name=None, engine="openpyxl", nrows=MAX_EXCEL_ROWS)` → `dict[sheet_name, DataFrame]` | Sheet | First row = headers. Each data row is serialised as `"Header: value; Header: value"`, repeating headers on every row so each line keeps its meaning after chunking. Blank cells are omitted; empty rows, columns and sheets dropped; headerless columns named `Column N`; `25.0 → 25` (pandas turns ints into floats in columns with blanks); dates as `2026-01-01`. Rows beyond `MAX_EXCEL_ROWS` (default 5,000) per sheet are ignored with a warning. |
+| TXT | `path.read_bytes().decode(...)` trying `utf-8-sig` (UTF-8, strips a BOM), then `cp1252`, then `latin-1` | Whole file (one section) | Chunking (Phase 4) handles splitting. |
 
 **Scanned PDFs and OCR**
 A scanned PDF is a sequence of *images* of pages; it contains no text layer, so `get_text()` returns empty strings. Extracting text from images requires **OCR (Optical Character Recognition)**, e.g. Tesseract via `pytesseract`, or PyMuPDF's built-in OCR integration (`page.get_textpage_ocr()`, which needs Tesseract installed).
@@ -418,15 +425,15 @@ A scanned PDF is a sequence of *images* of pages; it contains no text layer, so 
 In this project OCR is an **optional future extension**. We *detect* the situation instead: if a PDF has pages but the total extracted text is below a small threshold (e.g. < 20 characters per page on average), processing fails with a clear message: *"This PDF appears to be scanned (no text layer). OCR is not enabled."*
 
 **Backend module/function**
-- `services/extraction_service.py::extract_text(file_path, file_type) -> list[ExtractedSection]` — dispatcher
+- `services/extraction_service.py::extract_text(path, file_type, *, max_excel_rows) -> ExtractionResult` — dispatcher; wraps any library exception in `ExtractionError`
 - `_extract_pdf()`, `_extract_docx()`, `_extract_pptx()`, `_extract_xlsx()`, `_extract_txt()`
 
 **Failure handling**
 | Failure | Handling |
 |---|---|
-| Corrupt / password-protected PDF | `fitz` raises or `doc.needs_pass` is true → `ExtractionError("PDF is encrypted or corrupt")` → document `status="failed"`. |
+| Password-protected PDF | `document.needs_pass` → `ExtractionError("This PDF is password-protected...")`. |
+| Corrupt file (any format) | The library raises (e.g. `pymupdf.FileDataError`) → `ExtractionError("The PDF file could not be read. It may be corrupt.")`. |
 | Scanned PDF (no text) | `ExtractionError("appears to be scanned...")`. |
-| Invalid DOCX/PPTX/XLSX zip | Library raises → wrapped in `ExtractionError`. |
 | Undecodable TXT | Fallback encodings; `latin-1` never fails, so worst case some odd characters (cleaned in Phase 3). |
 | No text at all | `ExtractionError("No extractable text found")`. |
 
@@ -466,23 +473,28 @@ Python standard library: `unicodedata`, `re`.
 **Output**
 `list[ExtractedSection]` (cleaned; empty sections removed).
 
-**How it works internally** — `clean_text(text)` applies, in order:
+**How it works internally** — `clean_text(text, join_wrapped_lines=...)` applies, in order:
 1. `unicodedata.normalize("NFKC", text)` — converts compatibility characters: ligatures `ﬁ → fi`, full-width digits, non-breaking spaces → normal spaces.
-2. Remove control characters except `\n` and `\t` (category `Cc`), and the replacement char `�`, zero-width spaces.
-3. Normalise line endings `\r\n`/`\r` → `\n`.
-4. Re-join words hyphenated across line breaks: `"employ-\nees" → "employees"`.
-5. Join single line breaks inside a paragraph (PDF hard-wraps): a `\n` not followed by another `\n` becomes a space — *unless* the next line looks like a list item (`-`, `•`, `1.`) or the current line looks like a heading (short, no ending punctuation).
-6. Collapse runs of spaces/tabs into one space; collapse 3+ newlines into exactly 2 (one paragraph break).
-7. Strip each line and the whole text.
+2. Normalise line endings `\r\n`/`\r` → `\n`.
+3. Remove control characters (Unicode category `Cc`, except `\n` and `\t`), invisible formatting characters (`Cf`: zero-width space, soft hyphen, BOM, direction overrides), private-use glyphs (`Co`) and the replacement char `�`.
+4. Collapse runs of spaces/tabs into one space; strip every line.
+5. *(wrapped text only)* Re-join words hyphenated across line breaks — only lowercase-to-lowercase (`"employ-\nees" → "employees"`), so `"COVID-\n19"` survives. Trade-off: a real compound split at a line end (`"well-\nknown"`) becomes `"wellknown"`.
+6. Collapse 3+ newlines into exactly 2 (one paragraph break).
+7. *(wrapped text only)* Inside each paragraph, a single line break becomes a space — *unless* the next line is a list item (`-`, `•`, `1.`, `2)`, `a)`) or the current line `looks_like_heading()`: ≤ 10 words, no sentence punctuation at the end, and ≥ 60 % of significant words capitalised (`"Annual Leave"` ✓, `"Employees are entitled to 25 days of"` ✗).
 
-Sections whose cleaned text is shorter than `MIN_SECTION_CHARS` (default 1) are dropped and counted in the logs (`empty_pages_skipped=3`).
+**Line joining (5 and 7) only applies to PDF and TXT.** Their line breaks are layout artefacts (the page was narrow). In DOCX, PPTX and XLSX every line break means something — a paragraph, a bullet, a spreadsheet row — and joining them would merge separate items.
+
+Sections that are empty after cleaning (blank pages, image-only slides) are dropped and counted in the logs (`empty_sections_skipped`). Section titles are cleaned too.
+
+**Inspecting it:** `python scripts/inspect_extraction.py path/to/file.pdf` prints every section's raw and cleaned text side by side.
 
 **Backend module/function**
-- `services/preprocessing_service.py::clean_text(text: str) -> str`
-- `services/preprocessing_service.py::preprocess_sections(sections) -> list[ExtractedSection]`
+- `services/preprocessing_service.py::clean_text(text: str, *, join_wrapped_lines: bool = False) -> str`
+- `services/preprocessing_service.py::looks_like_heading(line: str) -> bool`
+- `services/preprocessing_service.py::preprocess_sections(sections, file_type) -> list[ExtractedSection]`
 
 **Failure handling**
-Cleaning is pure string manipulation and doesn't raise in practice. If *every* section ends up empty, `document_service` fails the document with "No meaningful text after cleaning".
+Cleaning is pure string manipulation and doesn't raise in practice. If *every* section ends up empty, `document_service` fails the document with "No meaningful text remained after cleaning."
 
 **Example**
 Before:
@@ -1495,7 +1507,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **A** Documentation & architecture | Architecture & implementation guide (originally `project.md`, now this README) | ✅ Approved |
 | **B** Backend setup & configuration | `backend/` skeleton, `requirements.txt`, `.env.example`, `core/config.py`, `core/logging.py`, `core/exceptions.py`, `db/database.py`, `main.py`, `GET /api/health`, `.gitignore`, pytest setup | ✅ `uvicorn app.main:app --reload` starts; `/api/health` returns JSON; `/docs` renders; `pytest` passes |
 | **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | ✅ Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
-| **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | Each format extracts expected sections; scanned-PDF detection; tests pass |
+| **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | ✅ Each format extracts expected sections; scanned-PDF detection; tests pass |
 | **E** Chunking | `chunking_service.py`, chunk inspection script | Chunks respect size/overlap with metadata; tests pass |
 | **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | `(n, 384)` normalised output; similar sentences score higher |
 | **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | Upload → `ready` with chunk count; data survives restart; delete removes vectors |

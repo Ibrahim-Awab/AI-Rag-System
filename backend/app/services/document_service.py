@@ -11,14 +11,22 @@ Route handlers stay thin: they pass HTTP inputs in and get records/exceptions ou
 
 import logging
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 from typing import BinaryIO
 
 from app.core.config import Settings
-from app.core.exceptions import AppError, DocumentNotFoundError, DuplicateDocumentError
+from app.core.exceptions import (
+    AppError,
+    DocumentNotFoundError,
+    DuplicateDocumentError,
+    ExtractionError,
+)
 from app.db.database import get_connection
 from app.db.repositories import DocumentRecord, DocumentRepository
+from app.services.extraction_service import extract_text
+from app.services.preprocessing_service import preprocess_sections
 from app.utils.file_validation import (
     get_file_type,
     is_within_directory,
@@ -157,7 +165,7 @@ def process_document(document_id: str, settings: Settings) -> None:
 def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
     """
     The ingestion pipeline. Each phase adds its step here:
-        Phase D: extract text, clean it
+        Phase D: extract text, clean it          (done)
         Phase E: chunk
         Phase F: embed
         Phase G: store in ChromaDB, then mark the document "ready"
@@ -165,9 +173,33 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
     path = stored_file_path(record, settings)
     if not path.is_file():
         raise AppError("The stored file is missing. Please upload the document again.")
-    # Until Phase D exists, end honestly in "failed" instead of leaving the
+
+    # Phase 2 — extraction: file -> raw text per page/slide/sheet/section
+    started = time.perf_counter()
+    extraction = extract_text(path, record.file_type, max_excel_rows=settings.max_excel_rows)
+    extract_ms = round((time.perf_counter() - started) * 1000, 1)
+
+    # Phase 3 — cleaning: normalise text, drop empty sections
+    sections = preprocess_sections(extraction.sections, record.file_type)
+    if not sections:
+        raise ExtractionError("No meaningful text remained after cleaning.")
+
+    logger.info(
+        "text_extracted",
+        extra={
+            "document_id": record.id,
+            "file_type": record.file_type,
+            "page_count": extraction.page_count,
+            "sections": len(sections),
+            "empty_sections_skipped": len(extraction.sections) - len(sections),
+            "characters": sum(len(s.text) for s in sections),
+            "extract_ms": extract_ms,
+        },
+    )
+
+    # Until chunking exists, end honestly in "failed" instead of leaving the
     # document stuck in "processing".
-    raise AppError("Text extraction is not implemented yet (coming in Phase D).")
+    raise AppError("Chunking is not implemented yet (coming in Phase E).")
 
 
 # --- Queries ----------------------------------------------------------------------

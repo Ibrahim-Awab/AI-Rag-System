@@ -16,7 +16,7 @@ import pymupdf
 
 def make_pdf(pages: list[str] | None = None) -> bytes:
     document = pymupdf.open()
-    for text in pages or ["Hello from a PDF."]:
+    for text in pages or ["Hello from a PDF. This page has a real text layer."]:
         page = document.new_page()
         page.insert_text((72, 72), text)
     return document.tobytes()
