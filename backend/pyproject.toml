@@ -2,8 +2,11 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-# Real-model tests are slow (they load all-MiniLM-L6-v2); run them with `pytest -m slow`.
-addopts = "-ra -m 'not slow'"
+# Excluded by default:
+#   slow: real embedding model (loads all-MiniLM-L6-v2)  -> pytest -m slow
+#   llm:  real OpenAI API call (needs OPENAI_API_KEY, costs a fraction of a cent) -> pytest -m llm
+addopts = "-ra -m 'not slow and not llm'"
 markers = [
     "slow: tests that load real ML models (run with `pytest -m slow`)",
+    "llm: tests that call the real LLM API (run with `pytest -m llm`)",
 ]

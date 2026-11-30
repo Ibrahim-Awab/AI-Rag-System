@@ -113,6 +113,12 @@ class LLMRateLimitError(AppError):
     default_message = "The LLM rate limit was reached. Please try again shortly."
 
 
+class LLMTimeoutError(AppError):
+    code = "LLM_TIMEOUT"
+    status_code = 504
+    default_message = "The LLM took too long to respond. Please try again."
+
+
 class LLMProviderError(AppError):
     code = "LLM_ERROR"
     status_code = 502

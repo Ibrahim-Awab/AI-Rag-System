@@ -39,6 +39,7 @@ class RetrievedChunk:
     document_id: str
     filename: str
     chunk_index: int
+    file_type: str | None = None
     page_number: int | None = None
     section_title: str | None = None
     # Only filled when verification is requested (search debug endpoint):
@@ -130,6 +131,7 @@ def retrieve(
                 document_id=match.metadata["document_id"],
                 filename=match.metadata["filename"],
                 chunk_index=match.metadata["chunk_index"],
+                file_type=match.metadata.get("file_type"),
                 page_number=match.metadata.get("page_number"),
                 section_title=match.metadata.get("section_title"),
                 numpy_similarity=(
