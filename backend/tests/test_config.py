@@ -56,3 +56,9 @@ def test_api_key_is_hidden_and_detected():
     assert s.llm_configured
     assert "sk-test-123" not in repr(s)
     assert not make().llm_configured
+
+
+@pytest.mark.parametrize("name", ["ab", "-documents", "my collection", "docs!"])
+def test_invalid_chroma_collection_name_fails_at_startup(name):
+    with pytest.raises(ValidationError):
+        make(chroma_collection_name=name)

@@ -53,6 +53,12 @@ class DuplicateDocumentError(AppError):
     default_message = "This document has already been uploaded."
 
 
+class DocumentBusyError(AppError):
+    code = "DOCUMENT_BUSY"
+    status_code = 409
+    default_message = "This document is still being processed. Try again when it has finished."
+
+
 class NotFoundError(AppError):
     code = "NOT_FOUND"
     status_code = 404

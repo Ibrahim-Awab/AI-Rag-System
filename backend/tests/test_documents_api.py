@@ -7,6 +7,8 @@ from app.core.config import Settings
 from app.db.database import get_connection, init_db
 from app.db.repositories import DocumentRepository
 from app.main import create_app
+from app.core.exceptions import VectorStoreError
+from app.services import vector_store_service
 from tests.sample_files import SAMPLES, make_pdf, make_txt
 
 UPLOAD = "/api/documents/upload"
@@ -30,12 +32,15 @@ def test_upload_each_supported_type(client, settings, file_type):
     assert stored.read_bytes() == content
 
 
-def test_background_processing_ends_in_a_final_status(client):
-    doc_id = upload(client, "a.txt", make_txt()).json()["id"]
+def test_background_processing_makes_document_ready(client, settings):
+    doc_id = upload(client, "a.pdf", make_pdf(["Page one has enough text to index.", "Page two too, with text."])).json()["id"]
     # TestClient runs background tasks before returning, so processing is done.
     doc = client.get(f"/api/documents/{doc_id}").json()
-    assert doc["status"] == "failed"
-    assert "Phase G" in doc["error_message"]  # extract + chunk + embed worked; vector store comes next
+    assert doc["status"] == "ready", doc["error_message"]
+    assert doc["chunk_count"] == 2
+    assert doc["page_count"] == 2
+    assert doc["error_message"] is None
+    assert vector_store_service.count(settings) == 2
 
 
 def test_unreadable_document_fails_with_extraction_error(client):
@@ -68,9 +73,11 @@ def test_get_unknown_document_returns_404(client):
     assert response.json()["error"]["code"] == "NOT_FOUND"
 
 
-def test_delete_removes_file_and_record(client, settings):
+def test_delete_removes_vectors_file_and_record(client, settings):
     doc_id = upload(client, "a.pdf", make_pdf()).json()["id"]
+    assert vector_store_service.count(settings) == 1
     assert client.delete(f"/api/documents/{doc_id}").status_code == 204
+    assert vector_store_service.count(settings) == 0
     assert client.get(f"/api/documents/{doc_id}").status_code == 404
     assert list(settings.storage_dir.iterdir()) == []
     assert client.delete(f"/api/documents/{doc_id}").status_code == 404
@@ -165,3 +172,113 @@ def test_startup_marks_interrupted_documents_as_failed(settings):
         doc = client.get("/api/documents/d1").json()
     assert doc["status"] == "failed"
     assert "interrupted" in doc["error_message"]
+
+
+# --- Phase G: chunks, re-processing, cleanup -------------------------------------------------
+
+LONG_TEXT = " ".join(f"Sentence {i} explains part of the leave policy in some detail." for i in range(40))
+
+
+def test_list_chunks_in_order(client):
+    doc_id = upload(client, "policy.txt", make_txt(LONG_TEXT)).json()["id"]
+    body = client.get(f"/api/documents/{doc_id}/chunks").json()
+    assert body["total"] == client.get(f"/api/documents/{doc_id}").json()["chunk_count"] > 1
+    assert [c["chunk_index"] for c in body["chunks"]] == list(range(body["total"]))
+    first = body["chunks"][0]
+    assert first["id"] == f"{doc_id}_chunk_0"
+    assert first["text"].startswith("Sentence 0")
+    assert first["embedding_preview"] is None
+
+
+def test_list_chunks_pagination_and_embedding_preview(client):
+    doc_id = upload(client, "policy.txt", make_txt(LONG_TEXT)).json()["id"]
+    body = client.get(f"/api/documents/{doc_id}/chunks", params={"limit": 1, "offset": 1, "include_embedding": True}).json()
+    assert [c["chunk_index"] for c in body["chunks"]] == [1]
+    assert body["chunks"][0]["embedding_dimensions"] == 384
+    assert len(body["chunks"][0]["embedding_preview"]) == 8
+
+
+def test_list_chunks_unknown_document(client):
+    assert client.get("/api/documents/nope/chunks").status_code == 404
+
+
+def test_reprocess_with_new_chunk_size_replaces_old_vectors(client, app, settings):
+    settings.chunk_size, settings.chunk_overlap = 200, 20
+    doc_id = upload(client, "policy.txt", make_txt(LONG_TEXT)).json()["id"]
+    many = client.get(f"/api/documents/{doc_id}").json()["chunk_count"]
+
+    settings.chunk_size, settings.chunk_overlap = 1500, 100
+    response = client.post(f"/api/documents/{doc_id}/reprocess")
+    assert response.status_code == 202
+    assert response.json()["status"] == "processing"
+
+    doc = client.get(f"/api/documents/{doc_id}").json()
+    assert doc["status"] == "ready"
+    assert doc["chunk_count"] < many
+    # The old, extra chunks are gone — not left behind by upsert.
+    assert vector_store_service.count(settings) == doc["chunk_count"]
+
+
+def test_reprocess_retries_a_failed_document(client, fake_embedding_model, monkeypatch):
+    original_encode = fake_embedding_model.encode
+    monkeypatch.setattr(fake_embedding_model, "encode", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    doc_id = upload(client, "a.txt", make_txt("Some text to embed.")).json()["id"]
+    assert client.get(f"/api/documents/{doc_id}").json()["status"] == "failed"
+
+    monkeypatch.setattr(fake_embedding_model, "encode", original_encode)
+    client.post(f"/api/documents/{doc_id}/reprocess")
+    assert client.get(f"/api/documents/{doc_id}").json()["status"] == "ready"
+
+
+def test_reprocess_while_processing_is_rejected(client, settings):
+    doc_id = upload(client, "a.txt", make_txt("x y z")).json()["id"]
+    conn = get_connection(settings.sqlite_path)
+    DocumentRepository(conn).mark_processing(doc_id)
+    conn.close()
+    response = client.post(f"/api/documents/{doc_id}/reprocess")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "DOCUMENT_BUSY"
+
+
+def test_reprocess_unknown_document(client):
+    assert client.post("/api/documents/nope/reprocess").status_code == 404
+
+
+def test_failure_after_partial_storage_leaves_no_vectors(client, settings, monkeypatch):
+    original_add = vector_store_service.add_chunks
+
+    def store_then_fail(chunks, embeddings, settings):
+        original_add(chunks, embeddings, settings)
+        raise VectorStoreError("disk full")
+
+    monkeypatch.setattr(vector_store_service, "add_chunks", store_then_fail)
+    doc_id = upload(client, "a.txt", make_txt("Some text to embed.")).json()["id"]
+    doc = client.get(f"/api/documents/{doc_id}").json()
+    assert doc["status"] == "failed"
+    assert doc["error_message"] == "disk full"
+    assert vector_store_service.count(settings) == 0
+
+
+def test_delete_during_processing_leaves_no_orphan_vectors(client, settings, monkeypatch):
+    original_add = vector_store_service.add_chunks
+
+    def user_deletes_meanwhile(chunks, embeddings, settings):
+        conn = get_connection(settings.sqlite_path)
+        DocumentRepository(conn).delete(chunks[0].document_id)
+        conn.close()
+        return original_add(chunks, embeddings, settings)
+
+    monkeypatch.setattr(vector_store_service, "add_chunks", user_deletes_meanwhile)
+    upload(client, "a.txt", make_txt("Some text to embed."))
+    assert vector_store_service.count(settings) == 0
+
+
+def test_failed_vector_delete_keeps_the_document(client, settings, monkeypatch):
+    doc_id = upload(client, "a.txt", make_txt("Some text to embed.")).json()["id"]
+
+    def broken(document_id, settings):
+        raise VectorStoreError()
+
+    monkeypatch.setattr(vector_store_service, "delete_document_chunks", broken)
+    assert client.delete(f"/api/documents/{doc_id}").status_code == 503
+    assert client.get(f"/api/documents/{doc_id}").status_code == 200  # still there, user can retry

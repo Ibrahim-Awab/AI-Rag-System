@@ -35,7 +35,7 @@ class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     version: str
     environment: str
-    # One entry per dependency. vector_store is added in Phase G.
+    # One entry per dependency.
     components: dict[str, ComponentStatus]
 
 
@@ -61,3 +61,25 @@ class DocumentResponse(BaseModel):
     error_message: str | None
     created_at: str
     updated_at: str
+
+
+class ChunkResponse(BaseModel):
+    """One chunk as stored in ChromaDB."""
+
+    id: str
+    chunk_index: int
+    page_number: int | None = None
+    section_title: str | None = None
+    char_count: int
+    text: str
+    # Only with ?include_embedding=true: the vector's size and first values, for learning.
+    embedding_dimensions: int | None = None
+    embedding_preview: list[float] | None = None
+
+
+class ChunkListResponse(BaseModel):
+    document_id: str
+    total: int
+    offset: int
+    limit: int
+    chunks: list[ChunkResponse]

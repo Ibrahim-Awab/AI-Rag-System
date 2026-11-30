@@ -61,7 +61,10 @@ class Settings(BaseSettings):
     embedding_preload: bool = True
 
     # --- Vector store ---
-    chroma_collection_name: str = "documents"
+    # ChromaDB's naming rule: 3-512 characters from [a-zA-Z0-9._-], starting and ending alphanumeric.
+    chroma_collection_name: str = Field(
+        default="documents", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,510}[a-zA-Z0-9]$"
+    )
 
     # --- Retrieval defaults ---
     top_k: int = Field(default=5, ge=1, le=20)

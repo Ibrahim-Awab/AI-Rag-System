@@ -14,7 +14,12 @@ def test_health_ok(client, settings):
         "status": "ok",
         "version": __version__,
         "environment": "test",
-        "components": {"database": "ok", "llm": "not_configured", "embedding_model": "not_loaded"},
+        "components": {
+            "database": "ok",
+            "vector_store": "ok",
+            "llm": "not_configured",
+            "embedding_model": "not_loaded",
+        },
     }
     # Startup created the data folders inside the temp dir.
     assert settings.storage_dir.is_dir()

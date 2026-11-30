@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase F (Embedding generation) complete. Next: Phase G (ChromaDB integration).
+> **Status:** Phase G (ChromaDB integration) complete — the full ingestion pipeline works end to end. Next: Phase H (Cosine similarity retrieval).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -352,7 +352,7 @@ A multipart HTTP request with one file field (`file`). The frontend sends multip
 
 Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`. `process_document()` never raises: it is a background task, so there is no HTTP response left to report an error to — every outcome is recorded as a status instead. At startup, `recover_interrupted_documents()` marks documents still `processing` from a previous server run as `failed`.
 
-> **Current state:** extraction, cleaning, chunking and embedding run for real (logging `text_extracted`, `chunks_created` and `embeddings_created` events); the pipeline then stops in `failed` with *"Vector storage is not implemented yet (coming in Phase G)"* — deliberately, so documents never sit in `processing` forever. Phase G replaces the stub.
+Since Phase G the whole pipeline runs: `extract → clean → chunk → embed → store`, then `ready`. Each step logs an event (`text_extracted`, `chunks_created`, `embeddings_created`, `vectors_stored`, `document_processed` with `total_ms`). `POST /api/documents/{id}/reprocess` puts a `failed` or `ready` document back into `processing` and runs the pipeline again with the current settings — the retry path for failures, and the way to re-chunk after changing chunk size.
 
 **Backend module/function**
 - `api/routes/documents.py::upload_document()`
@@ -706,11 +706,15 @@ Records in collection `documents`; returns the number stored.
   ```python
   client.get_or_create_collection(
       name="documents",
-      metadata={"hnsw:space": "cosine"},   # distance function, fixed at creation
+      metadata={
+          "hnsw:space": "cosine",                                       # distance function, fixed at creation
+          "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",  # which vector space this is
+      },
       embedding_function=None,             # we supply vectors ourselves (D4)
   )
   ```
-  The distance function **cannot be changed after creation**; changing it requires recreating the collection and re-indexing.
+  The distance function **cannot be changed after creation**; changing it requires recreating the collection and re-indexing. For an *existing* collection Chroma silently ignores the metadata passed here and returns what was stored at creation — `get_collection()` relies on this: if the stored `embedding_model` differs from `EMBEDDING_MODEL_NAME`, it raises `VectorStoreError` instead of mixing vectors from two different models (Phase 7).
+- **Client** — one `PersistentClient` per directory per process, created with `anonymized_telemetry=False` (Chroma otherwise sends usage statistics). Opening it costs ~2–5 s on this machine, so it is created once and reused. Chroma's collection-name rule (3–512 chars of `[a-zA-Z0-9._-]`, alphanumeric at both ends) is enforced in `config.py`, so a bad `CHROMA_COLLECTION_NAME` fails at startup with a clear message.
 - **Record** — each record has four parts:
   | Field | Our value |
   |---|---|
@@ -718,20 +722,29 @@ Records in collection `documents`; returns the number stored.
   | `embedding` | 384 floats |
   | `document` | the chunk text (Chroma's name for "the stored text") |
   | `metadata` | `{document_id, filename, page_number, chunk_index, ...}` |
-- **Upsert** — `collection.upsert(ids, embeddings, documents, metadatas)` inserts new IDs and *replaces* existing ones. Because IDs are deterministic, re-processing a document overwrites its records instead of duplicating them. (When re-indexing with a different chunk size, the chunk count can shrink, so we first delete all records for that `document_id`, then upsert.) Large documents are written in batches (e.g. 500 records) to respect Chroma's max batch size.
+- **Upsert** — `collection.upsert(ids, embeddings, documents, metadatas)` inserts new IDs and *replaces* existing ones. Because IDs are deterministic, re-processing a document overwrites its records instead of duplicating them. (When re-indexing with a different chunk size, the chunk count can shrink, so we first delete all records for that `document_id`, then upsert.) Large documents are written in batches of 500 records (chromadb 1.5's maximum per call is 5,461). Measured: storing 12 chunks ≈ 0.85 s — writes are synced to disk.
 - **Metadata filtering** — `where={"document_id": {"$in": [...]}}` restricts a search to selected documents (used by the chat document filter) and `delete(where={"document_id": id})` removes all of one document's vectors.
 - **Index (HNSW)** — Chroma builds a *Hierarchical Navigable Small World* graph over the vectors: a multi-layer graph where each vector links to near neighbours. A search starts at the top (sparse) layer and greedily walks toward the query, descending layers, which finds the approximately-nearest neighbours in roughly logarithmic time instead of comparing against every vector. It is *approximate* (ANN) — extremely accurate in practice, and for small collections effectively exact.
 
 **Backend module/function**
-- `services/vector_store_service.py::get_collection()`
-- `add_chunks(chunks, embeddings) -> int`
-- `delete_document_chunks(document_id) -> None`
-- `get_document_chunks(document_id) -> list[ChunkRecord]` (for the chunk inspector)
-- `count() -> int` (dashboard "total indexed chunks")
-- `services/document_service.py::process_document()` — orchestrates Phases 2→6 and status updates.
+- `services/vector_store_service.py::get_collection(settings)` — open/create + embedding-model check
+- `add_chunks(chunks, embeddings, settings) -> int` — batched upsert
+- `delete_document_chunks(document_id, settings)` — `delete(where={"document_id": ...})`
+- `get_document_chunks(document_id, settings, *, include_embeddings=False) -> list[StoredChunk]` — sorted by `chunk_index` (Chroma returns no particular order); powers the chunk inspector
+- `count(settings) -> int` (dashboard "total indexed chunks"), `check_vector_store(settings) -> bool` (health)
+- `services/document_service.py::process_document()` — runs `_run_pipeline()` (Phases 2→6), then marks the document `ready`; `start_reprocessing()`; `list_document_chunks()`
 
 **Failure handling**
-Chroma errors are wrapped in `VectorStoreError`; the document is marked `failed`; any partial records for that `document_id` are deleted so the store never contains half a document. `/api/health` checks the collection is reachable.
+Chroma errors are wrapped in `VectorStoreError`; the document is marked `failed`; any partial records for that `document_id` are deleted (`_remove_partial_vectors()`) so the store never contains half a document. `/api/health` reports `vector_store: "ok" | "error"`, and an error makes the overall status `degraded`.
+
+Before storing, the pipeline deletes the document's existing records: on re-processing with a larger chunk size there are *fewer* chunks, and upsert alone would leave the old `_chunk_N` records with higher N behind (tested).
+
+**Edge cases handled**
+| Situation | Handling |
+|---|---|
+| Document deleted while it is being processed | After storing, the pipeline re-checks the row; if it's gone, it deletes the vectors it just wrote — no orphans. |
+| Re-process requested while already processing | `409 DOCUMENT_BUSY`. The check-and-set is one SQL statement (`UPDATE … WHERE status != 'processing'`), so two simultaneous clicks can't both start a pipeline. |
+| Embedding model changed in `.env` | `VectorStoreError` explaining that the store must be re-indexed (or the model switched back). |
 
 **Deleting a document** (`DELETE /api/documents/{id}`) removes, in order: Chroma records → stored file → SQLite row. If Chroma deletion fails, the SQLite row is kept so the user can retry (no orphaned vectors).
 
@@ -744,12 +757,11 @@ Chroma errors are wrapped in `VectorStoreError`; the document is marked `failed`
     "document_id": "3f1c9a2e-7b4d-4e0a-9c1f-2a8d5e6b7c90",
     "filename": "employee_handbook.pdf",
     "file_type": "pdf",
-    "page_number": 4,
-    "section_title": "",
     "chunk_index": 12,
-    "char_count": 131
+    "char_count": 131,
+    "page_number": 4
   },
-  "embedding": [0.0213, -0.0871, 0.0442, "... 381 more ..."]
+  "embedding": [0.0623, 0.0549, 0.064, "... 381 more ..."]
 }
 ```
 
@@ -1186,6 +1198,7 @@ Exceptions → HTTP error response:
 | `ExtractionError` | `EXTRACTION_FAILED` | 422 (stored on document during background processing) |
 | `EmbeddingError` | `EMBEDDING_FAILED` | 503 |
 | `VectorStoreError` | `VECTOR_STORE_ERROR` | 503 |
+| `DocumentBusyError` | `DOCUMENT_BUSY` | 409 |
 | `LLMNotConfiguredError` | `LLM_NOT_CONFIGURED` | 503 |
 | `LLMRateLimitError` | `LLM_RATE_LIMITED` | 429 |
 | `LLMProviderError` | `LLM_ERROR` | 502 |
@@ -1313,8 +1326,8 @@ Base URL: `http://localhost:8000/api`. All responses are JSON. Errors use the en
 | `GET /documents` | List all documents (newest first) | — | `DocumentResponse[]` |
 | `GET /documents/{document_id}` | One document with status/error | — | `DocumentResponse` |
 | `DELETE /documents/{document_id}` | Delete vectors, file and record | — | `204` |
-| `GET /documents/{document_id}/chunks` | Inspect stored chunks | `?limit=&offset=` | `ChunkListResponse` |
-| `POST /documents/{document_id}/reprocess` | Re-extract/re-chunk/re-embed with current settings (also "Retry" for failed docs) | — | `202` `DocumentResponse` |
+| `GET /documents/{document_id}/chunks` | Inspect chunks exactly as stored in ChromaDB, in `chunk_index` order | `?limit=50&offset=0&include_embedding=false` | `{ document_id, total, offset, limit, chunks: [{ id, chunk_index, page_number, section_title, char_count, text, embedding_dimensions, embedding_preview }] }` — the last two (vector size + first 8 values) only with `include_embedding=true` |
+| `POST /documents/{document_id}/reprocess` | Re-extract/re-chunk/re-embed with current settings (also "Retry" for failed docs) | — | `202` `DocumentResponse` (`status: "processing"`); `409 DOCUMENT_BUSY` if already processing |
 | `GET /documents/stats` | Dashboard numbers | — | `{ total_documents, total_chunks, processing, failed, recent_activity[] }` |
 
 `DocumentResponse`:
@@ -1349,10 +1362,10 @@ Suggested questions are generated once per document at the end of processing (on
 | `POST /evaluation/run` | `{ k? }` → `EvaluationReport` using `evaluation/sample_eval_set.json` |
 
 ### Health
-| `GET /health` | `{ "status": "ok \| degraded", "version": "0.1.0", "environment": "development", "components": { "database": "ok \| error", "llm": "configured \| not_configured", "embedding_model": "loaded \| not_loaded" } }` |
+| `GET /health` | `{ "status": "ok \| degraded", "version": "0.1.0", "environment": "development", "components": { "database": "ok \| error", "vector_store": "ok \| error", "llm": "configured \| not_configured", "embedding_model": "loaded \| not_loaded" } }` |
 |---|---|
 
-`embedding_model` (`loaded` \| `not_loaded`) was added in Phase F; checking it never triggers loading. `vector_store` is added in Phase G. A missing LLM key does not make the status `degraded` (uploads and search still work); a broken database does.
+`embedding_model` (`loaded` \| `not_loaded`) was added in Phase F; checking it never triggers loading. `vector_store` was added in Phase G. A missing LLM key or a model that is still loading does not make the status `degraded` (uploads and search still work); a broken database or vector store does.
 
 Every response carries an `X-Request-ID` header (a client-supplied one is reused if it matches `[A-Za-z0-9._-]{1,64}`); the same ID appears in the error envelope and in every log line for that request.
 
@@ -1446,7 +1459,7 @@ EMBEDDING_DEVICE=cpu            # cpu | cuda | mps
 EMBEDDING_PRELOAD=true          # load the model in a background thread at startup
 
 # --- Vector store ---
-CHROMA_COLLECTION_NAME=documents
+CHROMA_COLLECTION_NAME=documents   # 3-512 chars of [a-zA-Z0-9._-], alphanumeric at both ends
 
 # --- Retrieval defaults ---
 TOP_K=5
@@ -1517,7 +1530,7 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `chunking_service` | Max size respected, overlap present, separator preference, metadata, invalid params | Pure-function tests |
 | `embedding_service` | Shape/dtype/normalisation, error mapping, shape guard, truncation warning (fake model); real tokenizer IDs, 384 dims, semantic ranking, bad model name (real model, marked `slow`) | `FakeEmbeddingModel` in `conftest.py` hashes words into 384 dims, so fast tests never download the model |
 | `vector_math` | Cosine on known vectors (the Phase 8 worked example) | Exact values |
-| `vector_store_service` + `retrieval_service` | Upsert → query → delete roundtrip; Chroma distance ≈ 1 − NumPy cosine; threshold & document filter | Temporary Chroma dir |
+| `vector_store_service` + `retrieval_service` | Upsert/overwrite/delete roundtrip, ordering, batching, persistence after reopening, model-mismatch refusal, Chroma distance = 1 − NumPy cosine; (Phase H) threshold & document filter | Real ChromaDB: one folder per test session (opening a client costs seconds), a fresh collection per test |
 | `context_service` | Dedup, token budget, labels | Pure-function tests |
 | `chat_service` | Message building, history isolation between conversations, not-found path, LLM errors mapped | Fake `LLMProvider` |
 | `evaluation_service` | Precision@K / Recall@K / MRR on the worked examples | Exact values |
@@ -1557,7 +1570,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | ✅ Each format extracts expected sections; scanned-PDF detection; tests pass |
 | **E** Chunking | `chunking_service.py`, chunk inspection script | ✅ Chunks respect size/overlap with metadata; tests pass |
 | **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | ✅ `(n, 384)` normalised output; similar sentences score higher |
-| **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | Upload → `ready` with chunk count; data survives restart; delete removes vectors |
+| **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | ✅ Upload → `ready` with chunk count; data survives restart; delete removes vectors |
 | **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
 | **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | Grounded answer with `[Source N]` for a real question; not-found path; error mapping |
 | **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | Multi-turn conversation via API with sources persisted; isolation test passes |

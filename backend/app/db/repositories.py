@@ -98,13 +98,19 @@ class DocumentRepository:
         ).fetchall()
         return [DocumentRecord.from_row(row) for row in rows]
 
-    def mark_processing(self, document_id: str) -> None:
+    def mark_processing(self, document_id: str) -> bool:
+        """
+        Set status to 'processing' unless it already is. Returns False if it was
+        already processing. Check-and-set happens in ONE statement, so two
+        simultaneous "re-process" clicks can't both start a pipeline.
+        """
         with self.conn:
-            self.conn.execute(
+            cursor = self.conn.execute(
                 "UPDATE documents SET status = 'processing', error_message = NULL, updated_at = ? "
-                "WHERE id = ?",
+                "WHERE id = ? AND status != 'processing'",
                 (utc_now(), document_id),
             )
+        return cursor.rowcount == 1
 
     def mark_ready(
         self,

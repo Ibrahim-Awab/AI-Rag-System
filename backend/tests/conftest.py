@@ -7,6 +7,7 @@ Settings pointing at a fresh temporary directory, with no OpenAI key.
 
 import hashlib
 import re
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -58,14 +59,25 @@ def fake_embedding_model(request, monkeypatch):
     yield fake
 
 
+@pytest.fixture(scope="session")
+def shared_chroma_dir(tmp_path_factory) -> Path:
+    """
+    One ChromaDB folder for the whole test session: opening a Chroma client
+    costs a few seconds, so tests share the client and stay isolated by each
+    using their own collection (see `settings`).
+    """
+    return tmp_path_factory.mktemp("chroma_db")
+
+
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
+def settings(tmp_path: Path, shared_chroma_dir: Path) -> Settings:
     return Settings(
         _env_file=None,  # ignore backend/.env
         app_env="test",
         log_level="WARNING",
         storage_dir=tmp_path / "storage",
-        chroma_dir=tmp_path / "chroma_db",
+        chroma_dir=shared_chroma_dir,
+        chroma_collection_name=f"test_{uuid.uuid4().hex}",  # a fresh, empty collection per test
         sqlite_path=tmp_path / "data" / "app.db",
         openai_api_key="",  # explicit, in case the developer's shell exports one
         embedding_preload=False,  # never load the real model in fast tests

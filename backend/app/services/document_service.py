@@ -13,19 +13,21 @@ import logging
 import sqlite3
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from app.core.config import Settings
 from app.core.exceptions import (
     AppError,
+    DocumentBusyError,
     DocumentNotFoundError,
     DuplicateDocumentError,
     ExtractionError,
 )
 from app.db.database import get_connection
 from app.db.repositories import DocumentRecord, DocumentRepository
-from app.services import embedding_service
+from app.services import embedding_service, vector_store_service
 from app.services.chunking_service import chunk_sections
 from app.services.extraction_service import extract_text
 from app.services.preprocessing_service import preprocess_sections
@@ -146,31 +148,71 @@ def process_document(document_id: str, settings: Settings) -> None:
     """
     connection = get_connection(settings.sqlite_path)
     repo = DocumentRepository(connection)
+    started = time.perf_counter()
     try:
         record = repo.get(document_id)
         if record is None:  # deleted before processing started
             return
-        _run_pipeline(record, settings)
+        result = _run_pipeline(record, settings)
+
+        # The user may have deleted the document while we were working. Its
+        # row and file are gone, so the vectors we just stored are orphans.
+        if repo.get(document_id) is None:
+            vector_store_service.delete_document_chunks(document_id, settings)
+            logger.info("document_deleted_during_processing", extra={"document_id": document_id})
+            return
+
+        repo.mark_ready(
+            document_id,
+            chunk_count=result.chunk_count,
+            page_count=result.page_count,
+            chunk_size=settings.chunk_size,
+            chunk_overlap=settings.chunk_overlap,
+        )
+        logger.info(
+            "document_processed",
+            extra={
+                "document_id": document_id,
+                "chunks": result.chunk_count,
+                "total_ms": round((time.perf_counter() - started) * 1000, 1),
+            },
+        )
     except AppError as exc:
         logger.warning(
             "document_failed",
             extra={"document_id": document_id, "code": exc.code, "error_message": exc.message},
         )
+        _remove_partial_vectors(document_id, settings)
         repo.mark_failed(document_id, exc.message)
     except Exception:
         logger.exception("document_failed_unexpectedly", extra={"document_id": document_id})
+        _remove_partial_vectors(document_id, settings)
         repo.mark_failed(document_id, "An unexpected error occurred while processing this document.")
     finally:
         connection.close()
 
 
-def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
+def _remove_partial_vectors(document_id: str, settings: Settings) -> None:
+    """A failed document must not leave half of its chunks searchable."""
+    try:
+        vector_store_service.delete_document_chunks(document_id, settings)
+    except Exception:
+        logger.exception("partial_vector_cleanup_failed", extra={"document_id": document_id})
+
+
+@dataclass
+class PipelineResult:
+    chunk_count: int
+    page_count: int | None
+
+
+def _run_pipeline(record: DocumentRecord, settings: Settings) -> PipelineResult:
     """
-    The ingestion pipeline. Each phase adds its step here:
-        Phase D: extract text, clean it          (done)
-        Phase E: chunk                           (done)
-        Phase F: embed                           (done)
-        Phase G: store in ChromaDB, then mark the document "ready"
+    The ingestion pipeline, Phases 2–6:
+
+        file ─▶ extract ─▶ clean ─▶ chunk ─▶ embed ─▶ store in ChromaDB
+
+    Raises an AppError at the first step that fails.
     """
     path = stored_file_path(record, settings)
     if not path.is_file():
@@ -243,9 +285,21 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
         },
     )
 
-    # Until the vector store exists, end honestly in "failed" instead of leaving
-    # the document stuck in "processing".
-    raise AppError("Vector storage is not implemented yet (coming in Phase G).")
+    # Phase 6 — storage. Remove the document's old records first: when it is
+    # re-processed with a different chunk size there may be FEWER chunks now,
+    # and upsert alone would leave the old extra chunks behind.
+    started = time.perf_counter()
+    vector_store_service.delete_document_chunks(record.id, settings)
+    stored = vector_store_service.add_chunks(chunks, embeddings, settings)
+    logger.info(
+        "vectors_stored",
+        extra={
+            "document_id": record.id,
+            "records": stored,
+            "store_ms": round((time.perf_counter() - started) * 1000, 1),
+        },
+    )
+    return PipelineResult(chunk_count=stored, page_count=extraction.page_count)
 
 
 # --- Queries ----------------------------------------------------------------------
@@ -261,17 +315,46 @@ def get_document(connection: sqlite3.Connection, document_id: str) -> DocumentRe
     return record
 
 
+def list_document_chunks(
+    connection: sqlite3.Connection,
+    document_id: str,
+    settings: Settings,
+    *,
+    include_embeddings: bool = False,
+) -> list[vector_store_service.StoredChunk]:
+    """The chunks of one document exactly as stored in ChromaDB (chunk inspector)."""
+    get_document(connection, document_id)  # 404 if the document doesn't exist
+    return vector_store_service.get_document_chunks(
+        document_id, settings, include_embeddings=include_embeddings
+    )
+
+
+# --- Re-processing --------------------------------------------------------------------
+
+def start_reprocessing(connection: sqlite3.Connection, document_id: str) -> DocumentRecord:
+    """
+    Put a document back into "processing" so the pipeline can run again with
+    the current settings — to retry a failed document, or to re-chunk a ready
+    one after changing chunk size/overlap. The caller schedules process_document().
+    """
+    record = get_document(connection, document_id)
+    if not DocumentRepository(connection).mark_processing(document_id):
+        raise DocumentBusyError()  # two pipelines on one document would race each other
+    logger.info("document_reprocessing", extra={"document_id": document_id, "previous_status": record.status})
+    return get_document(connection, document_id)
+
+
 # --- Deletion -------------------------------------------------------------------------
 
 def delete_document(connection: sqlite3.Connection, document_id: str, settings: Settings) -> None:
     """
     Delete in dependency order so a failure never leaves orphans behind:
-      1. vectors in ChromaDB  (Phase G) — if this fails we stop, row still exists, user can retry
+      1. vectors in ChromaDB — if this fails we stop; the row still exists, so the user can retry
       2. the stored file
       3. the database row
     """
     record = get_document(connection, document_id)
-    # 1. Phase G: vector_store_service.delete_document_chunks(document_id)
+    vector_store_service.delete_document_chunks(document_id, settings)  # 1 — raises VectorStoreError on failure
     stored_file_path(record, settings).unlink(missing_ok=True)  # 2
     DocumentRepository(connection).delete(document_id)  # 3
     logger.info("document_deleted", extra={"document_id": document_id})

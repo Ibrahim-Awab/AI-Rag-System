@@ -5,8 +5,9 @@ from fastapi import APIRouter
 from app import __version__
 from app.api.dependencies import SettingsDep
 from app.db.database import check_db
-from app.services.embedding_service import is_model_loaded
 from app.models.schemas import HealthResponse
+from app.services.embedding_service import is_model_loaded
+from app.services.vector_store_service import check_vector_store
 
 router = APIRouter(tags=["health"])
 
@@ -15,6 +16,7 @@ router = APIRouter(tags=["health"])
 def health(settings: SettingsDep) -> HealthResponse:
     components = {
         "database": "ok" if check_db(settings.sqlite_path) else "error",
+        "vector_store": "ok" if check_vector_store(settings) else "error",
         # We only check that a key is present; calling OpenAI here would cost
         # money and add latency to a request the frontend polls.
         "llm": "configured" if settings.llm_configured else "not_configured",
@@ -27,7 +29,7 @@ def health(settings: SettingsDep) -> HealthResponse:
         ),
     }
     # A missing LLM key does not make the system unhealthy (uploads and search
-    # still work), but a broken database does.
+    # still work), but a broken database or vector store does.
     status = "degraded" if "error" in components.values() else "ok"
     return HealthResponse(
         status=status,

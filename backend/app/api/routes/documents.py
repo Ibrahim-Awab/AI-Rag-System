@@ -9,10 +9,10 @@ files, hashing, SQLite — is blocking, and FastAPI runs `def` handlers in a
 thread pool so they don't block the event loop.
 """
 
-from fastapi import APIRouter, BackgroundTasks, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Query, UploadFile, status
 
 from app.api.dependencies import DbDep, SettingsDep
-from app.models.schemas import DocumentResponse, ErrorResponse
+from app.models.schemas import ChunkListResponse, ChunkResponse, DocumentResponse, ErrorResponse
 from app.services import document_service
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -54,6 +54,62 @@ def list_documents(db: DbDep) -> list[DocumentResponse]:
 )
 def get_document(document_id: str, db: DbDep) -> DocumentResponse:
     return DocumentResponse.model_validate(document_service.get_document(db, document_id))
+
+
+@router.get(
+    "/{document_id}/chunks",
+    response_model=ChunkListResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+def list_document_chunks(
+    document_id: str,
+    db: DbDep,
+    settings: SettingsDep,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    include_embedding: bool = Query(default=False, description="Add each vector's size and first 8 values"),
+) -> ChunkListResponse:
+    """Inspect a document's chunks exactly as stored in the vector database."""
+    stored = document_service.list_document_chunks(
+        db, document_id, settings, include_embeddings=include_embedding
+    )
+    page = stored[offset : offset + limit]
+    chunks = [
+        ChunkResponse(
+            id=chunk.id,
+            chunk_index=chunk.metadata["chunk_index"],
+            page_number=chunk.metadata.get("page_number"),
+            section_title=chunk.metadata.get("section_title"),
+            char_count=chunk.metadata.get("char_count", len(chunk.text)),
+            text=chunk.text,
+            embedding_dimensions=len(chunk.embedding) if chunk.embedding is not None else None,
+            embedding_preview=(
+                [round(float(x), 4) for x in chunk.embedding[:8]] if chunk.embedding is not None else None
+            ),
+        )
+        for chunk in page
+    ]
+    return ChunkListResponse(
+        document_id=document_id, total=len(stored), offset=offset, limit=limit, chunks=chunks
+    )
+
+
+@router.post(
+    "/{document_id}/reprocess",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
+)
+def reprocess_document(
+    document_id: str,
+    background_tasks: BackgroundTasks,
+    db: DbDep,
+    settings: SettingsDep,
+) -> DocumentResponse:
+    """Run the pipeline again with the current settings (retry a failed document, or re-chunk)."""
+    record = document_service.start_reprocessing(db, document_id)
+    background_tasks.add_task(document_service.process_document, record.id, settings)
+    return DocumentResponse.model_validate(record)
 
 
 @router.delete(
