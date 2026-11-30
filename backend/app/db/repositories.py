@@ -1,0 +1,155 @@
+"""
+Repositories: all SQL lives here.
+
+A repository wraps one table with small, well-named methods. Services call
+`repo.get(document_id)` instead of writing SQL, which keeps business logic
+readable and lets us change storage details in one place.
+
+Every query uses `?` placeholders. Never build SQL with f-strings from user input.
+"""
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+DocumentStatus = str  # "processing" | "ready" | "failed"
+
+
+def utc_now() -> str:
+    """Current time as ISO-8601 UTC, e.g. '2026-12-01T10:15:02.123456Z'. Sorts correctly as text."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@dataclass
+class DocumentRecord:
+    """One row of the `documents` table."""
+
+    id: str
+    filename: str
+    stored_path: str
+    file_type: str
+    size_bytes: int
+    content_hash: str
+    status: DocumentStatus
+    error_message: str | None
+    page_count: int | None
+    chunk_count: int
+    chunk_size: int | None
+    chunk_overlap: int | None
+    suggested_questions: str | None
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "DocumentRecord":
+        return cls(**dict(row))
+
+
+class DocumentRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.conn = connection
+
+    def create(
+        self,
+        *,
+        document_id: str,
+        filename: str,
+        stored_path: str,
+        file_type: str,
+        size_bytes: int,
+        content_hash: str,
+    ) -> DocumentRecord:
+        """
+        Insert a new document with status 'processing'.
+
+        Raises sqlite3.IntegrityError if `content_hash` already exists (the
+        UNIQUE constraint is the final guard against duplicate uploads, even
+        if two identical files arrive at the same moment).
+        """
+        now = utc_now()
+        with self.conn:  # commits on success, rolls back on exception
+            self.conn.execute(
+                """
+                INSERT INTO documents
+                    (id, filename, stored_path, file_type, size_bytes, content_hash,
+                     status, chunk_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'processing', 0, ?, ?)
+                """,
+                (document_id, filename, stored_path, file_type, size_bytes, content_hash, now, now),
+            )
+        record = self.get(document_id)
+        assert record is not None
+        return record
+
+    def get(self, document_id: str) -> DocumentRecord | None:
+        row = self.conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+        return DocumentRecord.from_row(row) if row else None
+
+    def get_by_hash(self, content_hash: str) -> DocumentRecord | None:
+        row = self.conn.execute(
+            "SELECT * FROM documents WHERE content_hash = ?", (content_hash,)
+        ).fetchone()
+        return DocumentRecord.from_row(row) if row else None
+
+    def list_all(self) -> list[DocumentRecord]:
+        """Newest first. `rowid` breaks ties between rows created in the same microsecond."""
+        rows = self.conn.execute(
+            "SELECT * FROM documents ORDER BY created_at DESC, rowid DESC"
+        ).fetchall()
+        return [DocumentRecord.from_row(row) for row in rows]
+
+    def mark_processing(self, document_id: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE documents SET status = 'processing', error_message = NULL, updated_at = ? "
+                "WHERE id = ?",
+                (utc_now(), document_id),
+            )
+
+    def mark_ready(
+        self,
+        document_id: str,
+        *,
+        chunk_count: int,
+        page_count: int | None,
+        chunk_size: int,
+        chunk_overlap: int,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE documents
+                SET status = 'ready', error_message = NULL, chunk_count = ?, page_count = ?,
+                    chunk_size = ?, chunk_overlap = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (chunk_count, page_count, chunk_size, chunk_overlap, utc_now(), document_id),
+            )
+
+    def mark_failed(self, document_id: str, error_message: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE documents SET status = 'failed', error_message = ?, chunk_count = 0, "
+                "updated_at = ? WHERE id = ?",
+                (error_message, utc_now(), document_id),
+            )
+
+    def delete(self, document_id: str) -> bool:
+        with self.conn:
+            cursor = self.conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+        return cursor.rowcount > 0
+
+    def fail_interrupted(self, message: str) -> int:
+        """
+        Mark every 'processing' document as failed. Called once at startup:
+        background tasks run inside the server process, so if the server
+        stopped mid-processing, that work is gone and would otherwise show
+        'processing' forever.
+        """
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE documents SET status = 'failed', error_message = ?, updated_at = ? "
+                "WHERE status = 'processing'",
+                (message, utc_now()),
+            )
+        return cursor.rowcount

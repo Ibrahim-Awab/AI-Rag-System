@@ -38,3 +38,27 @@ class HealthResponse(BaseModel):
     # One entry per dependency. More components (vector_store, embedding_model)
     # are added as those phases are implemented.
     components: dict[str, ComponentStatus]
+
+
+# --- Documents (Phase 1) ------------------------------------------------------
+
+DocumentStatus = Literal["processing", "ready", "failed"]
+FileType = Literal["pdf", "docx", "pptx", "xlsx", "txt"]
+
+
+class DocumentResponse(BaseModel):
+    """A document as the frontend sees it. Internal fields (stored path, hash) are not exposed."""
+
+    # from_attributes: build directly from a DocumentRecord dataclass.
+    model_config = {"from_attributes": True}
+
+    id: str
+    filename: str
+    file_type: FileType
+    size_bytes: int
+    status: DocumentStatus
+    chunk_count: int
+    page_count: int | None
+    error_message: str | None
+    created_at: str
+    updated_at: str

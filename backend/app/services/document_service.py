@@ -1,0 +1,215 @@
+"""
+Document service: the document lifecycle.
+
+    upload ──▶ create_document()  ──▶ status "processing" ──▶ process_document() (background)
+                                                            ├─▶ "ready"   (Phases D–G fill this in)
+                                                            └─▶ "failed"  (+ error_message)
+    delete ──▶ delete_document()   removes vectors (Phase G), the stored file and the row
+
+Route handlers stay thin: they pass HTTP inputs in and get records/exceptions out.
+"""
+
+import logging
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import BinaryIO
+
+from app.core.config import Settings
+from app.core.exceptions import AppError, DocumentNotFoundError, DuplicateDocumentError
+from app.db.database import get_connection
+from app.db.repositories import DocumentRecord, DocumentRepository
+from app.utils.file_validation import (
+    get_file_type,
+    is_within_directory,
+    sanitize_display_filename,
+    save_stream_with_limit,
+    validate_file_signature,
+)
+
+logger = logging.getLogger(__name__)
+
+# An Office file may expand to at most this multiple of the upload limit (zip-bomb guard).
+_MAX_EXPANSION_RATIO = 10
+
+
+def stored_file_path(record: DocumentRecord, settings: Settings) -> Path:
+    """`stored_path` holds only the file name; the folder comes from settings."""
+    return settings.storage_dir / record.stored_path
+
+
+# --- Upload (Phase 1) -------------------------------------------------------------
+
+def create_document(
+    source: BinaryIO,
+    original_filename: str | None,
+    connection: sqlite3.Connection,
+    settings: Settings,
+) -> DocumentRecord:
+    """
+    Validate and store an uploaded file, then create its database record.
+
+    Steps (each can raise an AppError that becomes a 4xx response):
+      1. extension check          -> 415
+      2. copy with size limit     -> 413 / 400 empty   (also computes SHA-256)
+      3. content signature check  -> 415
+      4. duplicate check          -> 409
+      5. move into place as storage/{document_id}{ext}, insert row (status "processing")
+    """
+    file_type = get_file_type(original_filename)  # 1
+    display_name = sanitize_display_filename(original_filename or "")
+    document_id = str(uuid.uuid4())
+    extension = f".{file_type}"
+
+    settings.storage_dir.mkdir(parents=True, exist_ok=True)
+    # Write to a temporary name first; the final name only appears once the
+    # file has passed every check, so storage/ never holds unvalidated files.
+    temp_path = settings.storage_dir / f".upload-{document_id}.part"
+    final_path = settings.storage_dir / f"{document_id}{extension}"
+    if not is_within_directory(final_path, settings.storage_dir):  # defence in depth
+        raise RuntimeError("Refusing to write outside the storage directory")
+
+    saved = save_stream_with_limit(source, temp_path, settings.max_upload_size_bytes)  # 2
+    try:
+        validate_file_signature(  # 3
+            temp_path,
+            file_type,
+            max_uncompressed_bytes=settings.max_upload_size_bytes * _MAX_EXPANSION_RATIO,
+        )
+
+        repo = DocumentRepository(connection)
+        existing = repo.get_by_hash(saved.sha256)  # 4
+        if existing:
+            raise _duplicate_error(existing)
+
+        temp_path.replace(final_path)  # 5 — atomic rename on the same filesystem
+        try:
+            record = repo.create(
+                document_id=document_id,
+                filename=display_name,
+                stored_path=final_path.name,
+                file_type=file_type,
+                size_bytes=saved.size_bytes,
+                content_hash=saved.sha256,
+            )
+        except sqlite3.IntegrityError:
+            # Another identical upload won the race between our check and insert.
+            final_path.unlink(missing_ok=True)
+            existing = repo.get_by_hash(saved.sha256)
+            raise _duplicate_error(existing) from None
+        except BaseException:
+            final_path.unlink(missing_ok=True)  # no row -> no file
+            raise
+    finally:
+        temp_path.unlink(missing_ok=True)  # no-op if it was renamed
+
+    logger.info(
+        "upload_received",
+        extra={
+            "document_id": record.id,
+            "file_type": file_type,
+            "size_bytes": saved.size_bytes,
+        },
+    )
+    return record
+
+
+def _duplicate_error(existing: DocumentRecord | None) -> DuplicateDocumentError:
+    if existing is None:
+        return DuplicateDocumentError()
+    return DuplicateDocumentError(
+        f'This file was already uploaded as "{existing.filename}".',
+        details={"document_id": existing.id, "status": existing.status},
+    )
+
+
+# --- Processing (Phases 2–6, background) ---------------------------------------------
+
+def process_document(document_id: str, settings: Settings) -> None:
+    """
+    Run the ingestion pipeline for one document. Runs as a FastAPI background
+    task after the upload response has been sent, so it opens its own database
+    connection (the request's connection is already closed).
+
+    It never raises: every outcome ends as status "ready" or "failed", because
+    nobody is waiting on an HTTP response to report an exception to.
+    """
+    connection = get_connection(settings.sqlite_path)
+    repo = DocumentRepository(connection)
+    try:
+        record = repo.get(document_id)
+        if record is None:  # deleted before processing started
+            return
+        _run_pipeline(record, settings)
+    except AppError as exc:
+        logger.warning(
+            "document_failed",
+            extra={"document_id": document_id, "code": exc.code, "error_message": exc.message},
+        )
+        repo.mark_failed(document_id, exc.message)
+    except Exception:
+        logger.exception("document_failed_unexpectedly", extra={"document_id": document_id})
+        repo.mark_failed(document_id, "An unexpected error occurred while processing this document.")
+    finally:
+        connection.close()
+
+
+def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
+    """
+    The ingestion pipeline. Each phase adds its step here:
+        Phase D: extract text, clean it
+        Phase E: chunk
+        Phase F: embed
+        Phase G: store in ChromaDB, then mark the document "ready"
+    """
+    path = stored_file_path(record, settings)
+    if not path.is_file():
+        raise AppError("The stored file is missing. Please upload the document again.")
+    # Until Phase D exists, end honestly in "failed" instead of leaving the
+    # document stuck in "processing".
+    raise AppError("Text extraction is not implemented yet (coming in Phase D).")
+
+
+# --- Queries ----------------------------------------------------------------------
+
+def list_documents(connection: sqlite3.Connection) -> list[DocumentRecord]:
+    return DocumentRepository(connection).list_all()
+
+
+def get_document(connection: sqlite3.Connection, document_id: str) -> DocumentRecord:
+    record = DocumentRepository(connection).get(document_id)
+    if record is None:
+        raise DocumentNotFoundError()
+    return record
+
+
+# --- Deletion -------------------------------------------------------------------------
+
+def delete_document(connection: sqlite3.Connection, document_id: str, settings: Settings) -> None:
+    """
+    Delete in dependency order so a failure never leaves orphans behind:
+      1. vectors in ChromaDB  (Phase G) — if this fails we stop, row still exists, user can retry
+      2. the stored file
+      3. the database row
+    """
+    record = get_document(connection, document_id)
+    # 1. Phase G: vector_store_service.delete_document_chunks(document_id)
+    stored_file_path(record, settings).unlink(missing_ok=True)  # 2
+    DocumentRepository(connection).delete(document_id)  # 3
+    logger.info("document_deleted", extra={"document_id": document_id})
+
+
+# --- Startup recovery -------------------------------------------------------------------
+
+def recover_interrupted_documents(settings: Settings) -> int:
+    """Mark documents left in 'processing' by a previous server run as failed (see D2)."""
+    connection = get_connection(settings.sqlite_path)
+    try:
+        count = DocumentRepository(connection).fail_interrupted(
+            "Processing was interrupted by a server restart. Please re-process or re-upload."
+        )
+    finally:
+        connection.close()
+    if count:
+        logger.warning("interrupted_documents_recovered", extra={"count": count})
+    return count

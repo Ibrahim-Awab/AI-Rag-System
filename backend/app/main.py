@@ -25,13 +25,18 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
-from app.api.routes import health
+from app.api.routes import documents, health
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, request_id_var
 from app.db.database import init_db
+from app.services.document_service import recover_interrupted_documents
 
 logger = logging.getLogger(__name__)
+
+# Multipart encoding adds boundaries and headers around the file bytes, so the
+# request body is allowed to be slightly larger than the file size limit.
+_MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 
 # Client-supplied request IDs are only accepted if they look harmless
 # (they end up in logs and response headers).
@@ -61,6 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for directory in (settings.storage_dir, settings.chroma_dir):
             directory.mkdir(parents=True, exist_ok=True)
         init_db(settings.sqlite_path)
+        recover_interrupted_documents(settings)
         logger.info(
             "app_started",
             extra={
@@ -83,8 +89,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
 
     # --- Middleware -----------------------------------------------------------
-    # Starlette runs middleware in reverse order of registration, so CORS
-    # (added last) is the outermost layer and also adds its headers to errors.
+    # Starlette runs middleware in reverse order of registration (last added =
+    # outermost). Resulting order for an incoming request:
+    #   CORS -> request context (ID, logging, 500s) -> body size limit -> routes
+    # so even a 413 from the size limit gets a request ID, a log line and CORS headers.
+
+    @app.middleware("http")
+    async def limit_body_size_middleware(request: Request, call_next):
+        """
+        Reject oversized requests from the Content-Length header, BEFORE the body
+        is read. FastAPI parses the whole multipart body before the route handler
+        runs, so a size check inside the handler alone would only happen after a
+        2 GB upload had already been received and written to a temp file.
+
+        Clients can omit Content-Length (chunked encoding); for those, the
+        counted copy in `save_stream_with_limit` still enforces the limit.
+        """
+        content_length = request.headers.get("content-length", "")
+        limit = settings.max_upload_size_bytes + _MULTIPART_OVERHEAD_BYTES
+        if content_length.isdigit() and int(content_length) > limit:
+            return error_response(
+                413, "FILE_TOO_LARGE", f"File exceeds the {settings.max_upload_size_mb} MB limit."
+            )
+        return await call_next(request)
 
     @app.middleware("http")
     async def request_context_middleware(request: Request, call_next):
@@ -153,6 +180,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # --- Routers --------------------------------------------------------------
     app.include_router(health.router, prefix="/api")
+    app.include_router(documents.router, prefix="/api")
 
     return app
 

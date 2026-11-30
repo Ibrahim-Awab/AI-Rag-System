@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase B (Backend setup & configuration) complete. Next: Phase C (Document upload & validation).
+> **Status:** Phase C (Document upload & validation) complete. Next: Phase D (Text extraction & preprocessing).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -334,23 +334,28 @@ A multipart HTTP request with one file field (`file`). The frontend sends multip
 
 **How it works internally**
 1. **Extension check** — lower-cased suffix must be in the allow-list `{.pdf, .docx, .pptx, .xlsx, .txt}`.
-2. **Size check** — the upload is streamed to a temporary file in 1 MB blocks; if the running total exceeds `MAX_UPLOAD_SIZE_MB` (default 25 MB), we stop reading and reject. (Checking `Content-Length` alone is not trustworthy.)
+2. **Size check** — enforced twice:
+   - *Before the body is read*: FastAPI parses the entire multipart body before the route handler runs, so a check inside the handler would only fire after a 2 GB upload had already been received. `limit_body_size_middleware` (in `main.py`) therefore rejects requests whose `Content-Length` header exceeds the limit + 1 MB multipart overhead, in under a millisecond.
+   - *While copying*: clients may omit `Content-Length` (chunked transfer encoding), and headers can't be fully trusted, so the file is also copied to a temporary file in 1 MB blocks while counting bytes; past `MAX_UPLOAD_SIZE_MB` (default 25 MB) we stop and delete the partial file. The same pass computes the SHA-256 hash.
 3. **Content (magic-byte) check** — the client-supplied MIME type is easy to fake, so we inspect the first bytes:
    - PDF starts with `%PDF-`.
    - DOCX/PPTX/XLSX are ZIP archives (start with `PK\x03\x04`) and must contain `word/document.xml`, `ppt/presentation.xml`, or `xl/workbook.xml` respectively.
    - TXT must decode as UTF-8 (with fallback to `cp1252`/`latin-1`) and contain no NUL bytes.
-4. **Filename sanitisation** — the original name is kept *only as display metadata* (stripped of path components via `Path(name).name`, control characters removed, length-limited). The file on disk is stored as `storage/{document_id}{ext}` — the user never controls the path, which prevents path traversal (`../../etc/passwd`).
-5. **Duplicate detection (optional)** — a SHA-256 hash of the content is stored; uploading an identical file returns a `409` pointing to the existing document.
-6. **Record creation** — insert into `documents` with `status = "processing"`.
+4. **Filename sanitisation** — the original name is kept *only as display metadata* (both `/` and `\\` treated as separators and only the last part kept, NFC-normalised, invisible/control characters such as NUL, newlines and right-to-left overrides removed, whitespace collapsed, shortened to 200 characters keeping the extension). The file is first written as `storage/.upload-{id}.part` and only renamed to its final name `storage/{document_id}{ext}` once every check passes — the user never controls the path, which prevents path traversal (`../../etc/passwd`).
+5. **Duplicate detection** — the SHA-256 hash is looked up; an identical file returns `409` with the existing `document_id` and its status in `details`. The `UNIQUE` constraint on `content_hash` is the final guard if two identical uploads race. (Renaming a file doesn't change its hash, so a renamed copy is still a duplicate.)
+6. **Record creation** — insert into `documents` with `status = "processing"`. If the insert fails, the stored file is removed, so storage never holds files without a row.
 7. **Schedule processing** — `background_tasks.add_task(document_service.process_document, document_id)`.
 
-Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`.
+Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`. `process_document()` never raises: it is a background task, so there is no HTTP response left to report an error to — every outcome is recorded as a status instead. At startup, `recover_interrupted_documents()` marks documents still `processing` from a previous server run as `failed`.
+
+> **Phase C note:** the pipeline after upload is a stub that ends in `failed` with *"Text extraction is not implemented yet (coming in Phase D)"* — deliberately, so documents never sit in `processing` forever. Phases D–G replace it step by step.
 
 **Backend module/function**
 - `api/routes/documents.py::upload_document()`
-- `utils/file_validation.py::validate_extension()`, `save_upload_with_size_limit()`, `validate_file_signature()`, `sanitize_display_filename()`
-- `services/document_service.py::create_document()`, `process_document()`
-- `db/repositories.py::DocumentRepository.create()`
+- `main.py::limit_body_size_middleware()` — Content-Length pre-check
+- `utils/file_validation.py::get_file_type()`, `save_stream_with_limit()`, `validate_file_signature()`, `sanitize_display_filename()`, `is_within_directory()`
+- `services/document_service.py::create_document()`, `process_document()`, `delete_document()`, `recover_interrupted_documents()`
+- `db/repositories.py::DocumentRepository` (`create`, `get`, `get_by_hash`, `list_all`, `mark_ready`, `mark_failed`, `delete`, `fail_interrupted`)
 
 **Failure handling**
 | Failure | Response |
@@ -358,7 +363,7 @@ Status lifecycle: `processing → ready` or `processing → failed` (with an `er
 | Extension not allowed | `415 Unsupported Media Type` — "Only PDF, DOCX, PPTX, XLSX and TXT files are supported." |
 | File too large | `413 Payload Too Large` — "File exceeds the 25 MB limit." |
 | Content doesn't match extension | `415` — "File content does not match its .docx extension." |
-| Empty file | `400` — "The uploaded file is empty." |
+| Empty file | `400 EMPTY_FILE` — "The uploaded file is empty." |
 | Duplicate | `409` — includes the existing `document_id`. |
 | Disk write error | `500` — temp file removed, nothing inserted into SQLite. |
 
@@ -1118,6 +1123,7 @@ Exceptions → HTTP error response:
 |---|---|---|
 | `UnsupportedFileError` | `UNSUPPORTED_FILE` | 415 |
 | `FileTooLargeError` | `FILE_TOO_LARGE` | 413 |
+| `EmptyFileError` | `EMPTY_FILE` | 400 |
 | `DuplicateDocumentError` | `DUPLICATE_DOCUMENT` | 409 |
 | `DocumentNotFoundError` / `ConversationNotFoundError` | `NOT_FOUND` | 404 |
 | `ExtractionError` | `EXTRACTION_FAILED` | 422 (stored on document during background processing) |
@@ -1301,7 +1307,7 @@ Every response carries an `X-Request-ID` header (a client-supplied one is reused
 CREATE TABLE documents (
   id              TEXT PRIMARY KEY,            -- UUID4
   filename        TEXT NOT NULL,               -- sanitised display name
-  stored_path     TEXT NOT NULL,               -- storage/{id}{ext}
+  stored_path     TEXT NOT NULL,               -- file name only, "{id}{ext}"; folder comes from STORAGE_DIR
   file_type       TEXT NOT NULL,               -- pdf|docx|pptx|xlsx|txt
   size_bytes      INTEGER NOT NULL,
   content_hash    TEXT NOT NULL UNIQUE,        -- SHA-256 (duplicate detection)
@@ -1488,7 +1494,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 |---|---|---|
 | **A** Documentation & architecture | Architecture & implementation guide (originally `project.md`, now this README) | ✅ Approved |
 | **B** Backend setup & configuration | `backend/` skeleton, `requirements.txt`, `.env.example`, `core/config.py`, `core/logging.py`, `core/exceptions.py`, `db/database.py`, `main.py`, `GET /api/health`, `.gitignore`, pytest setup | ✅ `uvicorn app.main:app --reload` starts; `/api/health` returns JSON; `/docs` renders; `pytest` passes |
-| **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
+| **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | ✅ Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
 | **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | Each format extracts expected sections; scanned-PDF detection; tests pass |
 | **E** Chunking | `chunking_service.py`, chunk inspection script | Chunks respect size/overlap with metadata; tests pass |
 | **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | `(n, 384)` normalised output; similar sentences score higher |
