@@ -25,6 +25,7 @@ from app.core.exceptions import (
 )
 from app.db.database import get_connection
 from app.db.repositories import DocumentRecord, DocumentRepository
+from app.services import embedding_service
 from app.services.chunking_service import chunk_sections
 from app.services.extraction_service import extract_text
 from app.services.preprocessing_service import preprocess_sections
@@ -168,7 +169,7 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
     The ingestion pipeline. Each phase adds its step here:
         Phase D: extract text, clean it          (done)
         Phase E: chunk                           (done)
-        Phase F: embed
+        Phase F: embed                           (done)
         Phase G: store in ChromaDB, then mark the document "ready"
     """
     path = stored_file_path(record, settings)
@@ -224,9 +225,27 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
         },
     )
 
-    # Until embeddings exist, end honestly in "failed" instead of leaving the
-    # document stuck in "processing".
-    raise AppError("Embedding is not implemented yet (coming in Phase F).")
+    # Phase 5 — embeddings: one 384-dim vector per chunk, same order as `chunks`.
+    started = time.perf_counter()
+    embeddings = embedding_service.embed_texts(
+        [chunk.text for chunk in chunks],
+        model_name=settings.embedding_model_name,
+        device=settings.embedding_device,
+        batch_size=settings.embedding_batch_size,
+    )
+    logger.info(
+        "embeddings_created",
+        extra={
+            "document_id": record.id,
+            "vectors": embeddings.shape[0],
+            "dimensions": embeddings.shape[1],
+            "embed_ms": round((time.perf_counter() - started) * 1000, 1),
+        },
+    )
+
+    # Until the vector store exists, end honestly in "failed" instead of leaving
+    # the document stuck in "processing".
+    raise AppError("Vector storage is not implemented yet (coming in Phase G).")
 
 
 # --- Queries ----------------------------------------------------------------------

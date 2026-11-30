@@ -12,6 +12,7 @@ exception handlers and routers. Tests call it with their own `Settings`
 
 import logging
 import re
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -30,6 +31,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, request_id_var
 from app.db.database import init_db
+from app.services import embedding_service
 from app.services.document_service import recover_interrupted_documents
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,13 @@ def error_response(status_code: int, code: str, message: str, details=None) -> J
     return JSONResponse(status_code=status_code, content=jsonable_encoder(body))
 
 
+def _preload_embedding_model(settings: Settings) -> None:
+    try:
+        embedding_service.get_embedding_model(settings.embedding_model_name, settings.embedding_device)
+    except Exception:
+        pass  # already logged by get_embedding_model
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level, settings.log_format)
@@ -67,6 +76,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             directory.mkdir(parents=True, exist_ok=True)
         init_db(settings.sqlite_path)
         recover_interrupted_documents(settings)
+        if settings.embedding_preload:
+            # Warm up the embedding model in a background thread: the server is
+            # ready immediately, and the model is usually loaded before the first
+            # upload needs it. A failure here is only logged — processing will
+            # retry loading and report a clear error on the document.
+            threading.Thread(target=_preload_embedding_model, args=(settings,), daemon=True).start()
         logger.info(
             "app_started",
             extra={

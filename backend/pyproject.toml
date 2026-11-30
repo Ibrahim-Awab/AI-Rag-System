@@ -2,7 +2,8 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-ra"
+# Real-model tests are slow (they load all-MiniLM-L6-v2); run them with `pytest -m slow`.
+addopts = "-ra -m 'not slow'"
 markers = [
     "slow: tests that load real ML models (run with `pytest -m slow`)",
 ]

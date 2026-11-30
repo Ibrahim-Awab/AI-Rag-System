@@ -28,15 +28,14 @@ class ErrorResponse(BaseModel):
 
 # --- Health -------------------------------------------------------------------
 
-ComponentStatus = Literal["ok", "error", "configured", "not_configured"]
+ComponentStatus = Literal["ok", "error", "configured", "not_configured", "loaded", "not_loaded"]
 
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     version: str
     environment: str
-    # One entry per dependency. More components (vector_store, embedding_model)
-    # are added as those phases are implemented.
+    # One entry per dependency. vector_store is added in Phase G.
     components: dict[str, ComponentStatus]
 
 

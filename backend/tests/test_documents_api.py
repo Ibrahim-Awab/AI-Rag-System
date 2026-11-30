@@ -35,7 +35,7 @@ def test_background_processing_ends_in_a_final_status(client):
     # TestClient runs background tasks before returning, so processing is done.
     doc = client.get(f"/api/documents/{doc_id}").json()
     assert doc["status"] == "failed"
-    assert "Phase F" in doc["error_message"]  # extraction + chunking worked; embedding not implemented yet
+    assert "Phase G" in doc["error_message"]  # extract + chunk + embed worked; vector store comes next
 
 
 def test_unreadable_document_fails_with_extraction_error(client):
@@ -128,7 +128,7 @@ def small_limit_client(tmp_path):
     settings = Settings(
         _env_file=None, app_env="test", log_level="WARNING", openai_api_key="",
         storage_dir=tmp_path / "storage", chroma_dir=tmp_path / "chroma",
-        sqlite_path=tmp_path / "app.db", max_upload_size_mb=1,
+        sqlite_path=tmp_path / "app.db", max_upload_size_mb=1, embedding_preload=False,
     )
     with TestClient(create_app(settings)) as client:
         yield client, settings

@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app import __version__
 from app.api.dependencies import SettingsDep
 from app.db.database import check_db
+from app.services.embedding_service import is_model_loaded
 from app.models.schemas import HealthResponse
 
 router = APIRouter(tags=["health"])
@@ -17,6 +18,13 @@ def health(settings: SettingsDep) -> HealthResponse:
         # We only check that a key is present; calling OpenAI here would cost
         # money and add latency to a request the frontend polls.
         "llm": "configured" if settings.llm_configured else "not_configured",
+        # Never triggers loading — health must stay fast. "not_loaded" right after
+        # startup just means the background warm-up hasn't finished yet.
+        "embedding_model": (
+            "loaded"
+            if is_model_loaded(settings.embedding_model_name, settings.embedding_device)
+            else "not_loaded"
+        ),
     }
     # A missing LLM key does not make the system unhealthy (uploads and search
     # still work), but a broken database does.

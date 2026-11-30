@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     embedding_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
     embedding_batch_size: int = Field(default=32, ge=1, le=512)
     embedding_device: Literal["cpu", "cuda", "mps"] = "cpu"
+    # Load the model in the background at startup, so the first upload doesn't wait for it.
+    embedding_preload: bool = True
 
     # --- Vector store ---
     chroma_collection_name: str = "documents"

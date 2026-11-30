@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase E (Chunking) complete. Next: Phase F (Embedding generation).
+> **Status:** Phase F (Embedding generation) complete. Next: Phase G (ChromaDB integration).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -222,7 +222,8 @@ rag/
 │   │       └── vector_math.py      # NumPy cosine_similarity() for learning & verification
 │   ├── scripts/
 │   │   ├── inspect_extraction.py   # Print raw vs cleaned text per section for any file
-│   │   └── inspect_chunks.py       # Print chunks, metadata and overlaps for any file
+│   │   ├── inspect_chunks.py       # Print chunks, metadata and overlaps for any file
+│   │   └── embedding_demo.py       # Tokens, a real vector, and cosine similarities between sentences
 │   ├── evaluation/
 │   │   └── sample_eval_set.json    # Hand-labelled questions → expected chunk/page IDs
 │   ├── storage/                    # Uploaded original files (git-ignored)
@@ -351,7 +352,7 @@ A multipart HTTP request with one file field (`file`). The frontend sends multip
 
 Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`. `process_document()` never raises: it is a background task, so there is no HTTP response left to report an error to — every outcome is recorded as a status instead. At startup, `recover_interrupted_documents()` marks documents still `processing` from a previous server run as `failed`.
 
-> **Current state:** extraction, cleaning and chunking run for real (logging `text_extracted` and `chunks_created` events); the pipeline then stops in `failed` with *"Embedding is not implemented yet (coming in Phase F)"* — deliberately, so documents never sit in `processing` forever. Phases F–G replace the stub step by step.
+> **Current state:** extraction, cleaning, chunking and embedding run for real (logging `text_extracted`, `chunks_created` and `embeddings_created` events); the pipeline then stops in `failed` with *"Vector storage is not implemented yet (coming in Phase G)"* — deliberately, so documents never sit in `processing` forever. Phase G replaces the stub.
 
 **Backend module/function**
 - `api/routes/documents.py::upload_document()`
@@ -620,7 +621,7 @@ Computers can't compare *meaning* of strings directly. Embeddings place texts in
 **How it works internally**
 1. **Tokenisation** — a WordPiece tokenizer splits text into sub-word tokens from a 30,522-token vocabulary and maps them to integer IDs, adding special tokens:
    `"Employees are entitled to 25 days"` → `[CLS] employees are entitled to 25 days [SEP]` → `[101, 5126, 2024, 4709, 2000, 2423, 2420, 102]`.
-   Unknown words are split into pieces (`"unentitled"` → `un`, `##ent`, `##itled`). Input longer than **256 tokens is truncated**.
+   Words not in the vocabulary are split into pieces (`##` = "continues the previous token"): `"embeddings"` → `em ##bed ##ding ##s`, `"ChromaDB"` → `ch ##rom ##ad ##b`. Input longer than **256 tokens is truncated** — see "Characters vs tokens" below.
 2. **Transformer encoding** — MiniLM-L6 is a small BERT-style transformer: 6 layers, hidden size 384. Each layer uses *self-attention*, letting every token's representation incorporate information from all other tokens (so "bank" in "river bank" differs from "bank account"). Output: one 384-dim vector **per token**.
 3. **Mean pooling** — average the token vectors (ignoring padding via the attention mask) into **one** 384-dim vector for the whole text.
 4. **L2 normalisation** — divide by the vector's length so it has norm 1. After this, cosine similarity equals the plain dot product.
@@ -629,31 +630,56 @@ Computers can't compare *meaning* of strings directly. Embeddings place texts in
 **What an embedding represents / dimensions**
 Each of the 384 numbers is a learned feature — not individually human-interpretable ("dimension 17 = vacation" is *not* how it works). Meaning is encoded in the *direction* of the whole vector. The model was trained (contrastive learning on ~1 billion sentence pairs) so that paraphrases point in similar directions. More dimensions can capture more nuance at higher storage/compute cost; 384 is a good speed/quality trade-off.
 
-**The model is loaded once** (lazy singleton on first use, warmed up at startup) — loading takes a few seconds and must not happen per request.
+**The model is loaded once** per process and cached in a dict keyed by `(model_name, device)`, guarded by a lock so two simultaneous first requests don't load it twice. With `EMBEDDING_PRELOAD=true` (default) a background thread loads it at startup, so the API is available immediately and the model is normally ready before the first upload; `/api/health` shows `embedding_model: "not_loaded"` until then, `"loaded"` after. Measured on this machine (4-core CPU): ~15–21 s to import PyTorch and load the model, then **12 chunks embedded in 1.7 s**. `sentence_transformers` is imported inside `get_embedding_model()`, so code paths that never embed don't pay the PyTorch import cost.
+
+**Characters vs tokens — truncation check.** `CHUNK_SIZE` is in characters, but the model's limit is 256 *tokens*. For ordinary English prose 800 characters ≈ 160–200 tokens, but symbol-heavy text tokenises much less efficiently: the URL `https://download.pytorch.org/whl/cpu` (36 chars) is **17 tokens**. `embed_texts()` therefore counts tokens with the model's tokenizer before encoding and logs `chunks_truncated_by_embedding_model` (with the longest token count) when any chunk exceeds the limit. Real measurement: chunking the first 7,000 characters of this README (markdown with code, URLs and links) at 800 characters produced 12 chunks, **1 of which was 278 tokens** — its last ~22 tokens are not represented in its vector. Remedies if this happens often for your documents: lower `CHUNK_SIZE` (e.g. 600), or make the chunker measure length in tokens (future improvement).
 
 **Backend module/function**
-- `services/embedding_service.py::get_embedding_model() -> SentenceTransformer` (cached)
-- `services/embedding_service.py::embed_texts(texts: list[str]) -> np.ndarray`
-- `services/embedding_service.py::embed_query(text: str) -> np.ndarray` (used in Phase 7)
+- `services/embedding_service.py::get_embedding_model(model_name, device) -> SentenceTransformer` (cached, thread-safe)
+- `services/embedding_service.py::embed_texts(texts, *, model_name, device, batch_size) -> np.ndarray` — shape `(n, 384)`, float32, rows normalised
+- `services/embedding_service.py::embed_query(text, *, model_name, device) -> np.ndarray` — shape `(384,)`, used in Phase 7
+- `services/embedding_service.py::count_tokens()`, `get_model_info()`, `is_model_loaded()`
+- `utils/vector_math.py::cosine_similarity()`, `cosine_distance()`, `dot_product()`, `l2_norm()`, `cosine_similarity_matrix()` — hand-written NumPy versions for learning and for verifying ChromaDB (Phase 8)
+- `services/document_service.py::_run_pipeline()` embeds all chunks and logs `embeddings_created` (count, dimensions, `embed_ms`)
 
 **Failure handling**
 | Failure | Handling |
 |---|---|
-| Model download fails (offline first run) | `EmbeddingError("Could not load embedding model ...")`; `/api/health` reports `embedding_model: "unavailable"`; document `failed`. |
-| Out of memory on huge docs | Batching bounds memory; error caught → document `failed`. |
-| Shape mismatch (n vectors ≠ n chunks) | Assertion → `EmbeddingError` (should never happen; guards against silent misalignment). |
+| Model download fails (offline first run, wrong name) | `EmbeddingError("Could not load the embedding model ... The first run needs internet access")`; `/api/health` keeps reporting `embedding_model: "not_loaded"`; document `failed`. |
+| `encode()` raises (e.g. out of memory) | Batching bounds memory; any exception → `EmbeddingError("The embedding model failed to process the text.")` → document `failed`. |
+| Shape mismatch (n vectors ≠ n chunks) | Check → `EmbeddingError("Unexpected embedding shape")` (should never happen; guards against vector *i* silently belonging to the wrong chunk). |
+| Chunk longer than 256 tokens | Not an error — the model truncates; we log a `chunks_truncated_by_embedding_model` warning. |
 
-**Example**
-```python
->>> v = embed_texts(["Employees are entitled to 25 days of paid annual leave per calendar year."])
->>> v.shape
-(1, 384)
->>> v[0][:8]
-array([ 0.0213, -0.0871,  0.0442,  0.0039, -0.0615,  0.0907, -0.0124,  0.0331], dtype=float32)
->>> float(np.linalg.norm(v[0]))
-1.0
+**Example** — real output of `python scripts/embedding_demo.py`:
 ```
-*(Values illustrative; real values are printed by the Phase F test script and recorded here.)*
+dimensions=384  max_seq_length=256 tokens  device=cpu
+
+1. TOKENISATION of: 'Employees are entitled to 25 days of paid annual leave per calendar year.'
+   tokens: ['[CLS]', 'employees', 'are', 'entitled', 'to', '25', 'days', 'of', 'paid', 'annual',
+            'leave', 'per', 'calendar', 'year', '.', '[SEP]']
+   ids:    [101, 5126, 2024, 4709, 2000, 2423, 2420, 1997, 3825, 3296, 2681, 2566, 8094, 2095, 1012, 102]
+
+2. EMBEDDING  shape: (6, 384) dtype: float32
+   first 8 values of the vector for text 2: [0.0623, 0.0549, 0.064, 0.0008, -0.0135, 0.0454, -0.0291, -0.0679]
+   L2 norm: 1.000000  (normalised -> 1.0)
+
+3. COSINE SIMILARITY to 'How many vacation days do I get?'
+   similarity  distance  text
+       0.5364    0.4636  Unused holiday can be carried over, up to a maximum of five days.
+       0.5174    0.4826  Employees are entitled to 25 days of paid annual leave per calendar year.
+       0.3278    0.6722  A doctor's note is required after three consecutive days of sick leave.
+       0.0834    0.9166  The capital of France is Paris.
+       0.0247    0.9753  Parking permits are issued by the facilities team at reception.
+
+   check: cosine == dot product for unit vectors: 0.517358 vs 0.517358
+```
+What this shows:
+- The question shares no keyword with the two best matches ("vacation" vs "holiday" / "annual leave") — this is *semantic* search; keyword search would have found nothing.
+- Sick leave is related (it's about days off) and lands in the middle; parking and Paris are unrelated and score near 0.
+- A question vs. a statement that answers it scores ~0.5, not ~0.9: questions and answers are phrased differently. This calibrates the retrieval threshold (Phase 8).
+- Distance = 1 − similarity, which is what ChromaDB will report.
+
+Try your own sentences: `python scripts/embedding_demo.py "Your question?" "Candidate sentence" "Another one"`.
 
 ---
 
@@ -837,7 +863,7 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 - `vector_math.cosine_similarity()` re-computes the score with NumPy on demand (inspection endpoint + unit test), proving the two agree to ~6 decimal places.
 
 **Threshold filtering**
-Top-K always returns K results — even if none are relevant (asking about "Mars rovers" against an HR handbook still returns the 5 *least-bad* chunks). The threshold removes chunks with `similarity < similarity_threshold`. If nothing passes, we skip the LLM's document context and answer *"I couldn't find information about that in your documents."* — cheaper and more honest. Typical MiniLM scores: strong match 0.55–0.85, related 0.35–0.55, unrelated < 0.25. The threshold is tunable in Settings, and the Chat UI shows every score so its effect is visible.
+Top-K always returns K results — even if none are relevant (asking about "Mars rovers" against an HR handbook still returns the 5 *least-bad* chunks). The threshold removes chunks with `similarity < similarity_threshold`. If nothing passes, we skip the LLM's document context and answer *"I couldn't find information about that in your documents."* — cheaper and more honest. Measured MiniLM scores (Phase 5 demo): question vs. a passage that answers it ≈ 0.50–0.55, related topic ≈ 0.33, unrelated < 0.10; near-paraphrases score higher (0.7–0.9). The default threshold of 0.30 therefore keeps answers and related passages while dropping unrelated text. The threshold is tunable in Settings, and the Chat UI shows every score so its effect is visible.
 
 **How it works internally**
 ```python
@@ -1323,10 +1349,10 @@ Suggested questions are generated once per document at the end of processing (on
 | `POST /evaluation/run` | `{ k? }` → `EvaluationReport` using `evaluation/sample_eval_set.json` |
 
 ### Health
-| `GET /health` | `{ "status": "ok \| degraded", "version": "0.1.0", "environment": "development", "components": { "database": "ok \| error", "llm": "configured \| not_configured" } }` |
+| `GET /health` | `{ "status": "ok \| degraded", "version": "0.1.0", "environment": "development", "components": { "database": "ok \| error", "llm": "configured \| not_configured", "embedding_model": "loaded \| not_loaded" } }` |
 |---|---|
 
-`vector_store` and `embedding_model` components are added to the health response in Phases F/G. A missing LLM key does not make the status `degraded` (uploads and search still work); a broken database does.
+`embedding_model` (`loaded` \| `not_loaded`) was added in Phase F; checking it never triggers loading. `vector_store` is added in Phase G. A missing LLM key does not make the status `degraded` (uploads and search still work); a broken database does.
 
 Every response carries an `X-Request-ID` header (a client-supplied one is reused if it matches `[A-Za-z0-9._-]{1,64}`); the same ID appears in the error envelope and in every log line for that request.
 
@@ -1417,6 +1443,7 @@ CHUNK_OVERLAP=150
 EMBEDDING_MODEL_NAME=sentence-transformers/all-MiniLM-L6-v2
 EMBEDDING_BATCH_SIZE=32
 EMBEDDING_DEVICE=cpu            # cpu | cuda | mps
+EMBEDDING_PRELOAD=true          # load the model in a background thread at startup
 
 # --- Vector store ---
 CHROMA_COLLECTION_NAME=documents
@@ -1488,7 +1515,7 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `extraction_service` | Each format returns expected sections & page numbers; encrypted/corrupt/scanned → `ExtractionError` | Fixture files generated in `conftest.py` (PyMuPDF/python-docx/python-pptx/openpyxl can *create* files) |
 | `preprocessing_service` | Each cleaning rule (ligatures, hyphenation, whitespace, paragraph preservation) | Table-driven tests |
 | `chunking_service` | Max size respected, overlap present, separator preference, metadata, invalid params | Pure-function tests |
-| `embedding_service` | Shape (n, 384), normalised, similar sentences score higher than unrelated | Real model (marked `slow`) |
+| `embedding_service` | Shape/dtype/normalisation, error mapping, shape guard, truncation warning (fake model); real tokenizer IDs, 384 dims, semantic ranking, bad model name (real model, marked `slow`) | `FakeEmbeddingModel` in `conftest.py` hashes words into 384 dims, so fast tests never download the model |
 | `vector_math` | Cosine on known vectors (the Phase 8 worked example) | Exact values |
 | `vector_store_service` + `retrieval_service` | Upsert → query → delete roundtrip; Chroma distance ≈ 1 − NumPy cosine; threshold & document filter | Temporary Chroma dir |
 | `context_service` | Dedup, token budget, labels | Pure-function tests |
@@ -1496,7 +1523,7 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `evaluation_service` | Precision@K / Recall@K / MRR on the worked examples | Exact values |
 | API | Upload → poll → ready → chat → delete happy path; error envelopes | `TestClient`, fake embedder + fake LLM for speed |
 
-Commands: `pytest` (fast suite), `pytest -m slow` (real model). Frontend: `npm run lint` and `npm run build` (type check) as the quality gate.
+Commands: `pytest` (fast suite — `slow` tests are excluded by default in `pyproject.toml`), `pytest -m slow` (real model, ~40 s). Frontend: `npm run lint` and `npm run build` (type check) as the quality gate.
 
 ---
 
@@ -1529,7 +1556,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | ✅ Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
 | **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | ✅ Each format extracts expected sections; scanned-PDF detection; tests pass |
 | **E** Chunking | `chunking_service.py`, chunk inspection script | ✅ Chunks respect size/overlap with metadata; tests pass |
-| **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | `(n, 384)` normalised output; similar sentences score higher |
+| **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | ✅ `(n, 384)` normalised output; similar sentences score higher |
 | **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | Upload → `ready` with chunk count; data survives restart; delete removes vectors |
 | **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
 | **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | Grounded answer with `[Source N]` for a real question; not-found path; error mapping |
