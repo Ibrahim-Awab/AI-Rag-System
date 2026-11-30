@@ -59,6 +59,12 @@ class DocumentBusyError(AppError):
     default_message = "This document is still being processed. Try again when it has finished."
 
 
+class InvalidSettingsError(AppError):
+    code = "INVALID_SETTINGS"
+    status_code = 422
+    default_message = "The settings are invalid."
+
+
 class NotFoundError(AppError):
     code = "NOT_FOUND"
     status_code = 404

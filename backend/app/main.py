@@ -26,7 +26,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
-from app.api.routes import documents, health
+from app.api.routes import documents, evaluation, health
+from app.api.routes import settings as settings_routes
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, request_id_var
@@ -196,6 +197,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Routers --------------------------------------------------------------
     app.include_router(health.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")
+    app.include_router(settings_routes.router, prefix="/api")
+    app.include_router(evaluation.router, prefix="/api")
 
     return app
 

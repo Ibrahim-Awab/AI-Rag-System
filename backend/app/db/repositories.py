@@ -8,6 +8,7 @@ readable and lets us change storage details in one place.
 Every query uses `?` placeholders. Never build SQL with f-strings from user input.
 """
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -159,3 +160,30 @@ class DocumentRepository:
                 (message, utc_now()),
             )
         return cursor.rowcount
+
+
+class SettingsRepository:
+    """
+    User overrides of runtime settings, one row per key, values stored as JSON.
+    Only keys the user changed are stored; everything else falls back to .env.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.conn = connection
+
+    def get_all(self) -> dict:
+        rows = self.conn.execute("SELECT key, value FROM settings").fetchall()
+        return {row["key"]: json.loads(row["value"]) for row in rows}
+
+    def set_many(self, values: dict) -> None:
+        with self.conn:
+            self.conn.executemany(
+                # "Upsert": insert, or overwrite the value if the key exists.
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [(key, json.dumps(value)) for key, value in values.items()],
+            )
+
+    def clear(self) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM settings")

@@ -8,7 +8,7 @@ The frontend's `types/api.ts` mirrors these definitions.
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # --- Errors (Phase 13) -------------------------------------------------------
@@ -58,6 +58,9 @@ class DocumentResponse(BaseModel):
     status: DocumentStatus
     chunk_count: int
     page_count: int | None
+    # Settings the document was last indexed with (None until it has been processed).
+    chunk_size: int | None = None
+    chunk_overlap: int | None = None
     error_message: str | None
     created_at: str
     updated_at: str
@@ -83,3 +86,92 @@ class ChunkListResponse(BaseModel):
     offset: int
     limit: int
     chunks: list[ChunkResponse]
+
+
+# --- Settings (Phase 14 knobs, editable at runtime) --------------------------------------
+
+class RetrievalSettings(BaseModel):
+    """The runtime-tunable settings. Defaults come from .env; overrides from the database."""
+
+    chunk_size: int = Field(ge=100, le=4000, description="Max characters per chunk (new/re-processed documents)")
+    chunk_overlap: int = Field(ge=0, le=1000, description="Characters shared between neighbouring chunks")
+    top_k: int = Field(ge=1, le=20, description="How many chunks to retrieve per question")
+    similarity_threshold: float = Field(ge=0.0, le=1.0, description="Minimum cosine similarity to use a chunk")
+    max_context_tokens: int = Field(ge=500, le=100_000, description="Token budget for retrieved context")
+    chat_history_turns: int = Field(ge=0, le=20, description="Previous Q&A turns sent to the LLM")
+
+    @model_validator(mode="after")
+    def _overlap_smaller_than_chunk(self) -> "RetrievalSettings":
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("chunk_overlap must be smaller than chunk_size")
+        return self
+
+
+class RetrievalSettingsUpdate(BaseModel):
+    """PUT /api/settings body: send only the fields you want to change."""
+
+    model_config = {"extra": "forbid"}  # a typo like "topk" is an error, not silently ignored
+
+    chunk_size: int | None = None
+    chunk_overlap: int | None = None
+    top_k: int | None = None
+    similarity_threshold: float | None = None
+    max_context_tokens: int | None = None
+    chat_history_turns: int | None = None
+
+
+class EmbeddingInfo(BaseModel):
+    model_name: str
+    device: str
+    loaded: bool
+    dimensions: int | None = None      # known once the model is loaded
+    max_seq_length: int | None = None  # tokens
+
+
+class LLMInfo(BaseModel):
+    provider: str
+    model: str
+    configured: bool                   # the key itself is never returned
+
+
+class SettingsResponse(BaseModel):
+    retrieval: RetrievalSettings
+    defaults: RetrievalSettings        # the .env values that "reset" restores
+    embedding: EmbeddingInfo
+    llm: LLMInfo
+
+
+# --- Search debug (Phase 8 inspection) ----------------------------------------------------
+
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    top_k: int | None = Field(default=None, ge=1, le=50, description="Default: current setting")
+    similarity_threshold: float | None = Field(default=None, ge=0.0, le=1.0, description="Default: current setting")
+    document_ids: list[str] | None = Field(default=None, description="Restrict to these documents; omit for all")
+
+
+class SearchCandidate(BaseModel):
+    rank: int
+    chunk_id: str
+    document_id: str
+    filename: str
+    page_number: int | None
+    section_title: str | None
+    chunk_index: int
+    distance: float = Field(description="Cosine distance as returned by ChromaDB")
+    similarity: float = Field(description="1 - distance")
+    numpy_similarity: float = Field(description="Cosine similarity recomputed with NumPy from the stored vector")
+    above_threshold: bool
+    text: str
+
+
+class SearchResponse(BaseModel):
+    query: str
+    top_k: int
+    similarity_threshold: float
+    searched_document_ids: list[str] | None
+    query_embedding_dimensions: int
+    query_embedding_preview: list[float]
+    embed_ms: float
+    search_ms: float
+    candidates: list[SearchCandidate]

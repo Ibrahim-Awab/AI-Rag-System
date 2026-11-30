@@ -27,7 +27,7 @@ from app.core.exceptions import (
 )
 from app.db.database import get_connection
 from app.db.repositories import DocumentRecord, DocumentRepository
-from app.services import embedding_service, vector_store_service
+from app.services import embedding_service, settings_service, vector_store_service
 from app.services.chunking_service import chunk_sections
 from app.services.extraction_service import extract_text
 from app.services.preprocessing_service import preprocess_sections
@@ -153,7 +153,11 @@ def process_document(document_id: str, settings: Settings) -> None:
         record = repo.get(document_id)
         if record is None:  # deleted before processing started
             return
-        result = _run_pipeline(record, settings)
+        # Chunk size/overlap may have been changed on the Settings page.
+        runtime = settings_service.get_retrieval_settings(connection, settings)
+        result = _run_pipeline(
+            record, settings, chunk_size=runtime.chunk_size, chunk_overlap=runtime.chunk_overlap
+        )
 
         # The user may have deleted the document while we were working. Its
         # row and file are gone, so the vectors we just stored are orphans.
@@ -166,8 +170,8 @@ def process_document(document_id: str, settings: Settings) -> None:
             document_id,
             chunk_count=result.chunk_count,
             page_count=result.page_count,
-            chunk_size=settings.chunk_size,
-            chunk_overlap=settings.chunk_overlap,
+            chunk_size=runtime.chunk_size,
+            chunk_overlap=runtime.chunk_overlap,
         )
         logger.info(
             "document_processed",
@@ -206,7 +210,9 @@ class PipelineResult:
     page_count: int | None
 
 
-def _run_pipeline(record: DocumentRecord, settings: Settings) -> PipelineResult:
+def _run_pipeline(
+    record: DocumentRecord, settings: Settings, *, chunk_size: int, chunk_overlap: int
+) -> PipelineResult:
     """
     The ingestion pipeline, Phases 2–6:
 
@@ -242,14 +248,13 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> PipelineResult:
     )
 
     # Phase 4 — chunking: sections -> overlapping chunks with metadata.
-    # (Phase H makes chunk size/overlap editable at runtime via /api/settings.)
     chunks = chunk_sections(
         sections,
         document_id=record.id,
         filename=record.filename,
         file_type=record.file_type,
-        chunk_size=settings.chunk_size,
-        chunk_overlap=settings.chunk_overlap,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
     )
     if not chunks:
         raise ExtractionError("No chunks could be produced from this document.")
@@ -259,8 +264,8 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> PipelineResult:
         extra={
             "document_id": record.id,
             "chunks": len(chunks),
-            "chunk_size": settings.chunk_size,
-            "chunk_overlap": settings.chunk_overlap,
+            "chunk_size": chunk_size,
+            "chunk_overlap": chunk_overlap,
             "min_chars": min(lengths),
             "avg_chars": round(sum(lengths) / len(lengths)),
             "max_chars": max(lengths),

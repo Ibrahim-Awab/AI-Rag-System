@@ -164,6 +164,65 @@ def get_document_chunks(
     return sorted(chunks, key=lambda chunk: chunk.metadata.get("chunk_index", 0))
 
 
+@dataclass
+class QueryMatch:
+    """One nearest-neighbour result from Chroma."""
+
+    id: str
+    text: str
+    metadata: dict
+    distance: float                   # cosine DISTANCE as computed by Chroma (0 = identical)
+    embedding: np.ndarray | None = None
+
+
+def query(
+    query_vector: np.ndarray,
+    settings: Settings,
+    *,
+    top_k: int,
+    document_ids: list[str] | None = None,
+    include_embeddings: bool = False,
+) -> list[QueryMatch]:
+    """
+    Find the `top_k` stored chunks nearest to `query_vector` (Phase 8).
+
+    THIS is where cosine similarity is calculated during a search: inside
+    Chroma, which walks its HNSW index computing cosine distance
+    (1 - cosine similarity) between the query vector and stored vectors.
+    Results come back sorted by distance, closest first.
+
+    `document_ids`: restrict the search to these documents (metadata filter).
+    None = search everything.
+    """
+    if document_ids is not None and not document_ids:
+        return []  # Chroma rejects an empty $in list; "no documents" means "no results"
+    collection = get_collection(settings)
+    include = ["documents", "metadatas", "distances"] + (["embeddings"] if include_embeddings else [])
+    try:
+        result = collection.query(
+            query_embeddings=[np.asarray(query_vector, dtype=np.float32).tolist()],
+            n_results=top_k,  # if fewer records exist, Chroma simply returns fewer
+            where={"document_id": {"$in": document_ids}} if document_ids else None,
+            include=include,
+        )
+    except Exception as exc:
+        logger.exception("vector_store_query_failed")
+        raise VectorStoreError("Search is temporarily unavailable.") from exc
+
+    # Chroma supports several query vectors per call; we send one, so take index [0].
+    ids = result["ids"][0]
+    return [
+        QueryMatch(
+            id=ids[i],
+            text=result["documents"][0][i],
+            metadata=result["metadatas"][0][i],
+            distance=float(result["distances"][0][i]),
+            embedding=np.asarray(result["embeddings"][0][i]) if include_embeddings else None,
+        )
+        for i in range(len(ids))
+    ]
+
+
 def count(settings: Settings) -> int:
     """Total number of stored chunks across all documents."""
     try:

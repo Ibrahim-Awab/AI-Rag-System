@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase G (ChromaDB integration) complete — the full ingestion pipeline works end to end. Next: Phase H (Cosine similarity retrieval).
+> **Status:** Phase H (Cosine similarity retrieval) complete — ingestion and retrieval work end to end. Next: Phase I (LLM integration).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -211,6 +211,7 @@ rag/
 │   │   │   ├── embedding_service.py    # Phase 5 & 7: text → 384-dim vectors
 │   │   │   ├── vector_store_service.py # Phase 6 & 8: ChromaDB wrapper (upsert, query, delete)
 │   │   │   ├── retrieval_service.py    # Phase 8: distance → similarity, threshold, top-K
+│   │   │   ├── settings_service.py     # Runtime settings: .env defaults + user overrides in SQLite
 │   │   │   ├── context_service.py      # Phase 9: build labelled, deduplicated, token-budgeted context
 │   │   │   ├── llm_service.py          # Phase 10: LLMProvider interface + OpenAIProvider
 │   │   │   ├── chat_service.py         # Phases 7–12 orchestration for one question
@@ -277,6 +278,7 @@ rag/
 | Added `context_service.py` | Context construction (Phase 9) has its own logic (dedup, token budget, labelling) and deserves isolated unit tests rather than being buried in `chat_service`. |
 | Added `evaluation_service.py`, `routes/evaluation.py`, `backend/evaluation/` | Phase 14 requires measurable retrieval quality and chunk inspection. |
 | Added `routes/health.py` | Keeps `/api/health` separate from business routes. |
+| Added `settings_service.py` + `SettingsRepository` | Runtime-editable settings need a merge rule (defaults from `.env`, overrides from SQLite) and whole-object validation; keeping that out of the route keeps the route thin. |
 | Added `utils/vector_math.py` | A hand-written cosine similarity used to *verify* ChromaDB's numbers — a key learning artifact. |
 | Added `backend/data/` | Location of the SQLite file, separate from vectors and uploads so each can be wiped independently. |
 
@@ -795,9 +797,9 @@ A query vector `np.ndarray (384,)`, normalised.
 3. `embed_query(retrieval_query)` → tokenise → encode → mean-pool → normalise, identical to Phase 5.
 
 **Backend module/function**
-- `api/routes/chat.py::ask_question()`
-- `services/chat_service.py::answer_question()` → `build_retrieval_query()`
-- `services/embedding_service.py::embed_query()`
+- `services/retrieval_service.py::retrieve()` — calls `embed_query()` first (implemented, Phase H)
+- `services/embedding_service.py::embed_query(text, *, model_name, device)` (Phase F)
+- `api/routes/chat.py::ask_question()`, `services/chat_service.py::answer_question()` → `build_retrieval_query()` (Phase J)
 
 **Failure handling**
 Empty/too long question → `422`. No ready documents → `400` "Upload and process at least one document first." Embedding failure → `503`.
@@ -827,12 +829,24 @@ Query vector, `top_k` (default **5**, range 1–20), `similarity_threshold` (def
 class RetrievedChunk:
     chunk_id: str
     text: str
-    similarity: float      # 0..1 (higher = more similar)
-    distance: float        # raw Chroma cosine distance (lower = more similar)
+    similarity: float        # 1 - distance; higher = more similar (−1..1, in practice ~−0.1..1)
+    distance: float          # raw Chroma cosine distance; lower = more similar (0..2)
+    above_threshold: bool    # would this chunk be sent to the LLM?
     document_id: str
     filename: str
-    page_number: int | None
     chunk_index: int
+    page_number: int | None = None
+    section_title: str | None = None
+    numpy_similarity: float | None = None   # only when verify_with_numpy=True
+
+@dataclass
+class RetrievalResult:
+    query: str
+    top_k: int
+    similarity_threshold: float
+    candidates: list[RetrievedChunk]   # EVERYTHING Chroma returned, best first
+    searched_document_ids: list[str] | None
+    # .chunks -> only the candidates above the threshold (what the LLM gets)
 ```
 
 **Cosine similarity — mathematically**
@@ -877,41 +891,56 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 **Threshold filtering**
 Top-K always returns K results — even if none are relevant (asking about "Mars rovers" against an HR handbook still returns the 5 *least-bad* chunks). The threshold removes chunks with `similarity < similarity_threshold`. If nothing passes, we skip the LLM's document context and answer *"I couldn't find information about that in your documents."* — cheaper and more honest. Measured MiniLM scores (Phase 5 demo): question vs. a passage that answers it ≈ 0.50–0.55, related topic ≈ 0.33, unrelated < 0.10; near-paraphrases score higher (0.7–0.9). The default threshold of 0.30 therefore keeps answers and related passages while dropping unrelated text. The threshold is tunable in Settings, and the Chat UI shows every score so its effect is visible.
 
+Rejected candidates are *kept* in `RetrievalResult.candidates` with `above_threshold=False` (only `.chunks` goes to the LLM), so the UI and the search-debug endpoint can show what was excluded and why. A threshold-free top-K would happily hand the LLM five unrelated chunks for every off-topic question.
+
 **How it works internally**
 ```python
+# vector_store_service.query()
 results = collection.query(
     query_embeddings=[query_vector.tolist()],
-    n_results=top_k,
+    n_results=top_k,           # if fewer records exist, Chroma just returns fewer
     where={"document_id": {"$in": document_ids}} if document_ids else None,
-    include=["documents", "metadatas", "distances"],
+    include=["documents", "metadatas", "distances"],   # + "embeddings" for NumPy verification
 )
-# results["distances"][0] -> [0.21, 0.34, 0.58, ...]  (sorted ascending)
+# results["distances"][0] -> [0.4862, 1.0319]   (one list per query vector; sorted ascending)
 ```
-Then: convert to similarity → filter by threshold → map to `RetrievedChunk` → already sorted by similarity descending.
+Then `retrieval_service.retrieve()`: `similarity = 1 − distance` (in `distance_to_similarity()`, the only place this conversion happens) → flag `above_threshold` → map to `RetrievedChunk`, already sorted by similarity descending. It logs `retrieval_completed` with the counts, the top 5 similarities and timings (measured: ~40–100 ms to embed the question, ~12–19 ms to search).
+
+**Document filter** — `resolve_document_filter(connection, document_ids)`: no selection (`None` or `[]`) → search everything (`where=None`). With a selection, only IDs that exist *and* are `ready` are kept; processing or failed documents have no complete vector set. If none remain, the result is empty — and the query is never sent, because Chroma rejects an empty `$in: []` list with an error.
+
+**Runtime settings** — `top_k` and `similarity_threshold` come from `settings_service.get_retrieval_settings()`: the `.env` defaults overlaid with whatever the user saved via `PUT /api/settings` (stored in the SQLite `settings` table). The search endpoint also accepts per-request overrides for experiments.
 
 **Backend module/function**
-- `services/vector_store_service.py::query(query_vector, top_k, document_ids)`
-- `services/retrieval_service.py::retrieve(query_vector, top_k, threshold, document_ids) -> list[RetrievedChunk]`
+- `services/vector_store_service.py::query(query_vector, settings, *, top_k, document_ids=None, include_embeddings=False) -> list[QueryMatch]`
+- `services/retrieval_service.py::retrieve(query, settings, *, top_k, similarity_threshold, document_ids=None, verify_with_numpy=False) -> RetrievalResult`
+- `services/retrieval_service.py::resolve_document_filter()`, `distance_to_similarity()`
+- `services/settings_service.py::get_retrieval_settings()`, `update_retrieval_settings()`, `reset_retrieval_settings()`
 - `utils/vector_math.py::cosine_similarity()`
-- `api/routes/evaluation.py::search_debug()` — `POST /api/evaluation/search`: returns raw retrieval results (Chroma distance, converted similarity, NumPy-recomputed similarity) without calling the LLM.
+- `api/routes/evaluation.py::search()` — `POST /api/evaluation/search`: runs only retrieval (no LLM) and returns every candidate with Chroma's distance, the converted similarity, the NumPy-recomputed similarity and the threshold verdict.
 
 **Failure handling**
-Chroma error → `VectorStoreError` → `503` "Search is temporarily unavailable". `top_k` greater than the number of stored chunks is clamped. Filter on documents that are not `ready` → those IDs are ignored.
+Chroma error → `VectorStoreError` → `503` "Search is temporarily unavailable". `top_k` greater than the number of stored chunks just returns fewer results. Filter on documents that are unknown or not `ready` → those IDs are ignored. Empty store → no candidates.
 
-**Example result**
-```json
-[
-  { "chunk_id": "3f1c..._chunk_12", "similarity": 0.7814, "distance": 0.2186,
-    "filename": "employee_handbook.pdf", "page_number": 4, "chunk_index": 12,
-    "text": "Annual Leave\n\nEmployees are entitled to 25 days ... Unused days (max 5) may be carried over." },
-  { "chunk_id": "3f1c..._chunk_13", "similarity": 0.6120, "distance": 0.3880,
-    "filename": "employee_handbook.pdf", "page_number": 4, "chunk_index": 13,
-    "text": "Unused days (max 5) may be carried over. Requests must be submitted ..." },
-  { "chunk_id": "3f1c..._chunk_31", "similarity": 0.2410, "distance": 0.7590,
-    "filename": "employee_handbook.pdf", "page_number": 9, "chunk_index": 31,
-    "text": "Parking permits are issued ..." }   ← removed by threshold 0.30
-]
+**Example** — real output of `POST /api/evaluation/search` (real model) over two small documents, `hr_policy.txt` (annual leave, sick leave, remote work, parking; 669 characters) and `it_guide.txt` (passwords, laptops):
 ```
+### I forgot my password
+  #1 sim=0.5138 dist=0.4862 numpy=0.5138 PASS it_guide.txt: 'Passwords\n\nPasswords must be at least 14 characters long ...'
+  #2 sim=-0.0319 dist=1.0319 numpy=-0.0319 drop hr_policy.txt: 'Annual Leave\n\nEmployees are entitled to 25 days ...'
+### What is the capital of France?
+  #1 sim=-0.0289 dist=1.0289 drop hr_policy.txt ...        <- top-K still returns something;
+  #2 sim=-0.0826 dist=1.0826 drop it_guide.txt ...          the threshold correctly passes nothing
+```
+`numpy` always equals `sim`: Chroma's distance really is `1 − cosine similarity`. Note that distances above 1 (negative similarity) do occur.
+
+**Experiment — chunk size changes what can be found.** At the default `chunk_size=800`, the whole 669-character `hr_policy.txt` became **one** chunk covering four topics. Its single vector is an average of leave, sickness, remote work and parking — and *"Can I work from home?"* scored only **0.196 → dropped**, although the answer is in the document. After `PUT /api/settings {"chunk_size": 300, "chunk_overlap": 50}` and `POST /documents/{id}/reprocess` (3 chunks):
+
+| Question | 1 chunk (800) | 3 chunks (300) |
+|---|---|---|
+| Can I work from home? | 0.196 (drop) | **0.315 (pass)** |
+| How many vacation days do I get? | 0.453 | **0.542** |
+| Where do I get a parking permit? | — | **0.434** (other chunks < 0.07) |
+
+This is the semantic-dilution effect from Phase 4, measured. It's also why Phase L evaluates chunk size systematically instead of trusting the default — dense documents with short sections may want smaller chunks.
 
 ---
 
@@ -1199,6 +1228,7 @@ Exceptions → HTTP error response:
 | `EmbeddingError` | `EMBEDDING_FAILED` | 503 |
 | `VectorStoreError` | `VECTOR_STORE_ERROR` | 503 |
 | `DocumentBusyError` | `DOCUMENT_BUSY` | 409 |
+| `InvalidSettingsError` | `INVALID_SETTINGS` | 422 |
 | `LLMNotConfiguredError` | `LLM_NOT_CONFIGURED` | 503 |
 | `LLMRateLimitError` | `LLM_RATE_LIMITED` | 429 |
 | `LLMProviderError` | `LLM_ERROR` | 502 |
@@ -1334,6 +1364,7 @@ Base URL: `http://localhost:8000/api`. All responses are JSON. Errors use the en
 ```json
 { "id": "uuid", "filename": "employee_handbook.pdf", "file_type": "pdf", "size_bytes": 482133,
   "status": "processing | ready | failed", "chunk_count": 38, "page_count": 12,
+  "chunk_size": 800, "chunk_overlap": 150,
   "error_message": null, "created_at": "...", "updated_at": "..." }
 ```
 
@@ -1351,14 +1382,16 @@ Suggested questions are generated once per document at the end of processing (on
 ### Settings
 | Method & path | Description |
 |---|---|
-| `GET /settings` | `{ retrieval: { chunk_size, chunk_overlap, top_k, similarity_threshold, max_context_tokens, chat_history_turns }, embedding: { model_name, dimensions, max_seq_length, device }, llm: { provider, model, configured } }` |
-| `PUT /settings` | Partial update of `retrieval` fields; validated (`chunk_overlap < chunk_size`, `1 ≤ top_k ≤ 20`, `0 ≤ threshold ≤ 1`, ...). Returns the full settings. |
-| `POST /settings/reset` | Restore `.env` defaults. |
+| `GET /settings` | `{ retrieval: { chunk_size, chunk_overlap, top_k, similarity_threshold, max_context_tokens, chat_history_turns }, defaults: { …same fields, the .env values… }, embedding: { model_name, device, loaded, dimensions, max_seq_length }, llm: { provider, model, configured } }`. `dimensions`/`max_seq_length` are `null` until the model is loaded — this endpoint never triggers loading. The API key is never returned. |
+| `PUT /settings` | Partial update: send only the fields to change. Unknown fields → `422 VALIDATION_ERROR`. The **merged** result is validated as a whole (`chunk_overlap < chunk_size`, `100 ≤ chunk_size ≤ 4000`, `1 ≤ top_k ≤ 20`, `0 ≤ similarity_threshold ≤ 1`, `500 ≤ max_context_tokens ≤ 100000`, `0 ≤ chat_history_turns ≤ 20`) → `422 INVALID_SETTINGS` with per-field `details`; nothing is saved on error. Returns the full settings. Overrides persist in SQLite across restarts. |
+| `POST /settings/reset` | Delete all overrides; back to `.env` defaults. |
+
+Chunk size/overlap apply to documents processed *after* the change; each document records the values it was indexed with (`chunk_size`, `chunk_overlap` in `DocumentResponse`), so the UI can suggest re-processing.
 
 ### Evaluation
 | Method & path | Description |
 |---|---|
-| `POST /evaluation/search` | `{ query, top_k?, document_ids? }` → raw retrieval with distance, similarity, NumPy similarity |
+| `POST /evaluation/search` | `{ query, top_k?, similarity_threshold?, document_ids? }` (omitted → current settings) → `{ query, top_k, similarity_threshold, searched_document_ids, query_embedding_dimensions, query_embedding_preview, embed_ms, search_ms, candidates: [{ rank, chunk_id, document_id, filename, page_number, section_title, chunk_index, distance, similarity, numpy_similarity, above_threshold, text }] }`. Retrieval only — no LLM call. |
 | `POST /evaluation/run` | `{ k? }` → `EvaluationReport` using `evaluation/sample_eval_set.json` |
 
 ### Health
@@ -1571,7 +1604,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **E** Chunking | `chunking_service.py`, chunk inspection script | ✅ Chunks respect size/overlap with metadata; tests pass |
 | **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | ✅ `(n, 384)` normalised output; similar sentences score higher |
 | **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | ✅ Upload → `ready` with chunk count; data survives restart; delete removes vectors |
-| **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
+| **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | ✅ Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
 | **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | Grounded answer with `[Source N]` for a real question; not-found path; error mapping |
 | **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | Multi-turn conversation via API with sources persisted; isolation test passes |
 | **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | Full flow works in the browser in light & dark mode; `npm run build` passes |
