@@ -35,7 +35,7 @@ def test_background_processing_ends_in_a_final_status(client):
     # TestClient runs background tasks before returning, so processing is done.
     doc = client.get(f"/api/documents/{doc_id}").json()
     assert doc["status"] == "failed"
-    assert "Phase E" in doc["error_message"]  # extraction worked; chunking is not implemented yet
+    assert "Phase F" in doc["error_message"]  # extraction + chunking worked; embedding not implemented yet
 
 
 def test_unreadable_document_fails_with_extraction_error(client):

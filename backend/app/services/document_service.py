@@ -25,6 +25,7 @@ from app.core.exceptions import (
 )
 from app.db.database import get_connection
 from app.db.repositories import DocumentRecord, DocumentRepository
+from app.services.chunking_service import chunk_sections
 from app.services.extraction_service import extract_text
 from app.services.preprocessing_service import preprocess_sections
 from app.utils.file_validation import (
@@ -166,7 +167,7 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
     """
     The ingestion pipeline. Each phase adds its step here:
         Phase D: extract text, clean it          (done)
-        Phase E: chunk
+        Phase E: chunk                           (done)
         Phase F: embed
         Phase G: store in ChromaDB, then mark the document "ready"
     """
@@ -197,9 +198,35 @@ def _run_pipeline(record: DocumentRecord, settings: Settings) -> None:
         },
     )
 
-    # Until chunking exists, end honestly in "failed" instead of leaving the
+    # Phase 4 — chunking: sections -> overlapping chunks with metadata.
+    # (Phase H makes chunk size/overlap editable at runtime via /api/settings.)
+    chunks = chunk_sections(
+        sections,
+        document_id=record.id,
+        filename=record.filename,
+        file_type=record.file_type,
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+    )
+    if not chunks:
+        raise ExtractionError("No chunks could be produced from this document.")
+    lengths = [len(chunk.text) for chunk in chunks]
+    logger.info(
+        "chunks_created",
+        extra={
+            "document_id": record.id,
+            "chunks": len(chunks),
+            "chunk_size": settings.chunk_size,
+            "chunk_overlap": settings.chunk_overlap,
+            "min_chars": min(lengths),
+            "avg_chars": round(sum(lengths) / len(lengths)),
+            "max_chars": max(lengths),
+        },
+    )
+
+    # Until embeddings exist, end honestly in "failed" instead of leaving the
     # document stuck in "processing".
-    raise AppError("Chunking is not implemented yet (coming in Phase E).")
+    raise AppError("Embedding is not implemented yet (coming in Phase F).")
 
 
 # --- Queries ----------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase D (Text extraction & preprocessing) complete. Next: Phase E (Chunking).
+> **Status:** Phase E (Chunking) complete. Next: Phase F (Embedding generation).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -221,7 +221,8 @@ rag/
 │   │       ├── file_validation.py  # Extension, magic-byte MIME, size, safe filenames
 │   │       └── vector_math.py      # NumPy cosine_similarity() for learning & verification
 │   ├── scripts/
-│   │   └── inspect_extraction.py   # Print raw vs cleaned text per section for any file
+│   │   ├── inspect_extraction.py   # Print raw vs cleaned text per section for any file
+│   │   └── inspect_chunks.py       # Print chunks, metadata and overlaps for any file
 │   ├── evaluation/
 │   │   └── sample_eval_set.json    # Hand-labelled questions → expected chunk/page IDs
 │   ├── storage/                    # Uploaded original files (git-ignored)
@@ -350,7 +351,7 @@ A multipart HTTP request with one file field (`file`). The frontend sends multip
 
 Status lifecycle: `processing → ready` or `processing → failed` (with an `error_message`). The frontend polls `GET /api/documents` every 2 s while any document is `processing`. `process_document()` never raises: it is a background task, so there is no HTTP response left to report an error to — every outcome is recorded as a status instead. At startup, `recover_interrupted_documents()` marks documents still `processing` from a previous server run as `failed`.
 
-> **Current state:** extraction and cleaning run for real (and log a `text_extracted` event with page/section/character counts and timing); the pipeline then stops in `failed` with *"Chunking is not implemented yet (coming in Phase E)"* — deliberately, so documents never sit in `processing` forever. Phases E–G replace the stub step by step.
+> **Current state:** extraction, cleaning and chunking run for real (logging `text_extracted` and `chunks_created` events); the pipeline then stops in `failed` with *"Embedding is not implemented yet (coming in Phase F)"* — deliberately, so documents never sit in `processing` forever. Phases F–G replace the stub step by step.
 
 **Backend module/function**
 - `api/routes/documents.py::upload_document()`
@@ -533,49 +534,67 @@ Cleaned `list[ExtractedSection]`, `document_id`, `filename`, `chunk_size`, `chun
 ```python
 @dataclass
 class Chunk:
-    id: str          # "{document_id}_chunk_{chunk_index}"
+    id: str                  # "{document_id}_chunk_{chunk_index}" — deterministic
     text: str
-    metadata: dict   # see below
+    document_id: str
+    filename: str
+    file_type: str
+    chunk_index: int         # 0, 1, 2, ... across the whole document
+    page_number: int | None
+    section_title: str | None
+
+    def metadata(self) -> dict: ...   # Chroma-ready metadata, see below
 ```
-Metadata (ChromaDB metadata values must be `str | int | float | bool` — no `None`, so missing values are omitted or stored as `-1`/`""`):
+`Chunk.metadata()` — ChromaDB metadata values must be `str | int | float | bool` (no `None`), so missing values (`page_number` for DOCX/TXT, `section_title` for PDF) are simply omitted:
 ```json
 {
   "document_id": "3f1c9a2e-7b4d-4e0a-9c1f-2a8d5e6b7c90",
   "filename": "employee_handbook.pdf",
   "file_type": "pdf",
-  "page_number": 4,
-  "section_title": "",
   "chunk_index": 12,
-  "char_count": 742
+  "char_count": 742,
+  "page_number": 4
 }
 ```
 
-**How it works internally — the recursive character splitting algorithm**
+**How it works internally — the recursive character splitting algorithm** (three steps)
+
+*1. Split* — `_split_into_pieces(text, chunk_size, separators)`:
 ```
-split(text, separators=["\n\n", "\n", ". ", " ", ""]):
-    if len(text) <= chunk_size: return [text]
-    sep = first separator that occurs in text
-    pieces = text.split(sep)                  # keep the separator attached
-    for each piece:
-        if len(piece) > chunk_size:
-            recurse on piece with the remaining (finer) separators
-    merge consecutive small pieces greedily into chunks ≤ chunk_size,
-    starting each new chunk with the last ~chunk_overlap characters
-    of the previous one (snapped to a word boundary)
+SEPARATORS = ["\n\n", "\n", ". ", "? ", "! ", "; ", ", ", " ", ""]
+            paragraphs → lines → sentences → clauses → words → characters
+
+if len(text) <= chunk_size: return [text]
+sep    = first separator that occurs in text
+pieces = text split on sep, separator kept at the end of each piece   # "A. B." → ["A. ", "B."]
+every piece still > chunk_size is split again with the remaining (finer) separators
+sep == "" (a single giant token, e.g. a long URL) → hard cut every chunk_size characters
 ```
+Keeping separators attached means joining all pieces reproduces the original text exactly — nothing is lost.
+
+*2. Merge* — `split_text()` walks the pieces, appending each to the current chunk until the next piece would push it past `chunk_size`; then the chunk is closed and a new one starts. Every chunk is stripped of edge whitespace at the end.
+
+*3. Overlap* — `_overlap_tail(previous_chunk, max_chars)`: a new chunk starts with the end of the previous one, at most `min(chunk_overlap, chunk_size − len(next_piece))` characters (so the new chunk can never exceed `chunk_size`), snapped to a clean start: right after the first sentence end (`. ! ?`) in that tail if there is one, otherwise right after the first space — never mid-word. Boundaries inside the tail's *trailing* whitespace are ignored (pieces end with their separator, so the tail almost always ends in `". "`; counting that boundary would yield an empty overlap — a bug the property tests caught). Consequence: when the next piece is itself almost `chunk_size` long, there is no room and that boundary has no overlap.
+
 So the splitter *prefers* to cut between paragraphs, then lines, then sentences, then words, and only as a last resort mid-word. Chunks never cross section (page) boundaries, so each chunk has exactly one page number. `chunk_index` is global within the document (0, 1, 2, …), giving stable, ordered IDs.
 
-Validation: `0 ≤ chunk_overlap < chunk_size`, `100 ≤ chunk_size ≤ 4000` (enforced by the settings schema).
+Validation: `0 ≤ chunk_overlap < chunk_size` (`split_text` raises `ValueError`), `100 ≤ chunk_size ≤ 4000` (enforced by the settings schema).
+
+**Inspecting it:** `python scripts/inspect_chunks.py path/to/file --chunk-size 800 --chunk-overlap 150` prints every chunk with its metadata, length and the overlap it shares with the previous chunk. On the first 7,000 characters of this README (as `.txt`): 12 chunks, 220/602/795 min/avg/max characters, boundaries at paragraph/heading breaks.
+
+**Known trade-off:** a chunk carries no context about *where* it is beyond its metadata — the second chunk of a DOCX section doesn't contain the heading, and spreadsheet chunks don't contain the sheet name. Prefixing chunks with that context ("contextual chunk headers") is listed under future improvements.
 
 **Backend module/function**
 - `services/chunking_service.py::split_text(text, chunk_size, chunk_overlap) -> list[str]`
-- `services/chunking_service.py::chunk_sections(sections, document_id, filename, file_type, chunk_size, chunk_overlap) -> list[Chunk]`
+- `services/chunking_service.py::chunk_sections(sections, *, document_id, filename, file_type, chunk_size, chunk_overlap) -> list[Chunk]`
+- Private helpers: `_split_into_pieces()`, `_split_keeping_separator()`, `_overlap_tail()`
+- `services/document_service.py::_run_pipeline()` calls it and logs `chunks_created` (count, min/avg/max characters)
 
 **Failure handling**
-Invalid settings are rejected at the API layer (`422`). If zero chunks are produced, the document fails with "No chunks produced".
+Invalid settings are rejected at the API layer (`422`). If zero chunks are produced, the document fails with "No chunks could be produced from this document."
 
 **Example** (`chunk_size=200, chunk_overlap=50` for readability)
-Text (310 chars): *"Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in advance via the HR portal. Managers approve requests within 3 working days."*
+Text (253 chars): *"Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in advance via the HR portal. Managers approve requests within 3 working days."*
 - Chunk 0: `"Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. Unused days (max 5) may be carried over."`
 - Chunk 1: `"Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in advance via the HR portal. Managers approve requests within 3 working days."` ← starts with the overlap
 
@@ -1249,6 +1268,7 @@ Baseline with `chunk_size=800`: Recall@5 = 0.90, MRR = 0.81. Experiment with `ch
 | **Query condensation** | LLM rewrites follow-ups into standalone questions before retrieval. |
 | **Better embedding models** | e.g. `bge-small-en-v1.5`, multilingual models, or hosted embeddings; requires re-indexing. |
 | **Semantic / structure-aware chunking** | Split by headings, tables kept whole, sentence-embedding breakpoints. |
+| **Contextual chunk headers** | Prefix each chunk with its document title / section heading / sheet name before embedding, so chunks that lost their heading still match questions about it. |
 | **Authentication & multi-tenancy** | Per-user documents and conversations. |
 | **LLM-as-judge evaluation** | Automatic faithfulness / answer-relevance scoring. |
 | **Additional providers** | Anthropic Claude, local models via Ollama — new `LLMProvider` subclasses. |
@@ -1508,7 +1528,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **B** Backend setup & configuration | `backend/` skeleton, `requirements.txt`, `.env.example`, `core/config.py`, `core/logging.py`, `core/exceptions.py`, `db/database.py`, `main.py`, `GET /api/health`, `.gitignore`, pytest setup | ✅ `uvicorn app.main:app --reload` starts; `/api/health` returns JSON; `/docs` renders; `pytest` passes |
 | **C** Upload & validation | `utils/file_validation.py`, `DocumentRepository`, documents routes (upload/list/get/delete), status lifecycle (processing stub) | ✅ Upload via `curl`/Swagger stores file + row; invalid files return correct error codes; tests pass |
 | **D** Extraction & preprocessing | `extraction_service.py`, `preprocessing_service.py`, test fixtures | ✅ Each format extracts expected sections; scanned-PDF detection; tests pass |
-| **E** Chunking | `chunking_service.py`, chunk inspection script | Chunks respect size/overlap with metadata; tests pass |
+| **E** Chunking | `chunking_service.py`, chunk inspection script | ✅ Chunks respect size/overlap with metadata; tests pass |
 | **F** Embedding generation | `embedding_service.py`, `utils/vector_math.py`, demo script printing real vectors & similarities (recorded in this doc) | `(n, 384)` normalised output; similar sentences score higher |
 | **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | Upload → `ready` with chunk count; data survives restart; delete removes vectors |
 | **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
