@@ -68,6 +68,7 @@ class LLMProvider(ABC):
 
 class OpenAIProvider(LLMProvider):
     name = "openai"
+    RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)  # seconds before the 2nd and 3rd attempt
 
     def __init__(self, settings: Settings) -> None:
         self.model = settings.openai_model
@@ -84,10 +85,53 @@ class OpenAIProvider(LLMProvider):
         if self._client is None:
             import openai
 
-            # max_retries: the SDK retries connection errors, 429s and 5xx
-            # responses with exponential backoff before raising.
-            self._client = openai.OpenAI(api_key=self._api_key, max_retries=2, timeout=self._timeout)
+            # max_retries=0: we retry ourselves (see _create_with_retries). The
+            # SDK's own retries treat every 429 alike and would also retry
+            # "out of credit" errors, where waiting can't help.
+            self._client = openai.OpenAI(api_key=self._api_key, max_retries=0, timeout=self._timeout)
         return self._client
+
+    @staticmethod
+    def _is_quota_error(exc: Exception) -> bool:
+        # 429 means either "too many requests" (wait and retry) or "out of
+        # credit" (waiting won't help). Observed for real in Dec 2026:
+        # code="credit_balance_exhausted", type="insufficient_quota";
+        # older responses used code="insufficient_quota". Check both fields.
+        return bool({getattr(exc, "code", None), getattr(exc, "type", None)} & _QUOTA_MARKERS)
+
+    def _is_transient(self, exc: Exception) -> bool:
+        """Errors worth retrying: they may succeed a moment later."""
+        import openai
+
+        if isinstance(exc, openai.RateLimitError):
+            return not self._is_quota_error(exc)
+        if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError)):
+            return True
+        return isinstance(exc, openai.APIStatusError) and exc.status_code >= 500
+
+    def _create_with_retries(self, messages: list[ChatMessage]):
+        """
+        One API call, retried on transient errors with exponential backoff
+        (RETRY_DELAYS: wait 1 s, then 2 s). Non-transient errors (bad key,
+        unknown model, no credit, bad request) are raised immediately.
+        """
+        client = self._get_client()
+        for attempt, delay in enumerate([*self.RETRY_DELAYS, None]):
+            try:
+                return client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=self._temperature,          # low = factual, repeatable answers
+                    max_completion_tokens=self._max_tokens,  # cap on the ANSWER length
+                )
+            except Exception as exc:
+                if delay is None or not self._is_transient(exc):
+                    raise
+                logger.warning(
+                    "llm_call_retrying",
+                    extra={"attempt": attempt + 1, "delay_s": delay, "error_type": type(exc).__name__},
+                )
+                time.sleep(delay)
 
     def generate(self, messages: list[ChatMessage]) -> LLMResult:
         if not self.is_configured():
@@ -96,12 +140,7 @@ class OpenAIProvider(LLMProvider):
 
         started = time.perf_counter()
         try:
-            response = self._get_client().chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=self._temperature,          # low = factual, repeatable answers
-                max_completion_tokens=self._max_tokens,  # cap on the ANSWER length
-            )
+            response = self._create_with_retries(messages)
         except openai.AuthenticationError as exc:
             raise self._error(exc, LLMProviderError("LLM authentication failed — check OPENAI_API_KEY."))
         except openai.PermissionDeniedError as exc:
@@ -109,12 +148,7 @@ class OpenAIProvider(LLMProvider):
         except openai.NotFoundError as exc:
             raise self._error(exc, LLMProviderError(f"The model '{self.model}' was not found. Check OPENAI_MODEL."))
         except openai.RateLimitError as exc:
-            # 429 means either "too many requests" (wait and retry) or "out of
-            # credit" (waiting won't help). Observed for real in Dec 2026:
-            # code="credit_balance_exhausted", type="insufficient_quota";
-            # older responses used code="insufficient_quota". Check both fields.
-            markers = {getattr(exc, "code", None), getattr(exc, "type", None)}
-            if markers & _QUOTA_MARKERS:
+            if self._is_quota_error(exc):
                 raise self._error(exc, LLMQuotaExceededError())
             raise self._error(exc, LLMRateLimitError())
         except openai.APITimeoutError as exc:  # must come before APIConnectionError (its parent class)

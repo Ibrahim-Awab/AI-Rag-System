@@ -298,3 +298,54 @@ class DashboardStats(BaseModel):
     total_chunks: int = Field(description="Chunks of ready documents (= records in the vector store)")
     total_conversations: int
     recent_activity: list[ActivityItem]
+
+
+# --- Retrieval evaluation (Phase 14) -------------------------------------------------------
+
+class EvidenceItem(BaseModel):
+    filename: str
+    contains: str = Field(description="Phrase that must appear in a retrieved chunk (case/whitespace-insensitive)")
+
+
+class EvalQuestionItem(BaseModel):
+    id: str
+    question: str = Field(min_length=1, max_length=2000)
+    evidence: list[EvidenceItem] = Field(default_factory=list, description="Empty = not answerable from the documents")
+
+
+class EvaluationRunRequest(BaseModel):
+    k: int | None = Field(default=None, ge=1, le=50, description="Default: current top_k setting")
+    similarity_threshold: float | None = Field(default=None, ge=0.0, le=1.0, description="Default: current setting")
+    questions: list[EvalQuestionItem] | None = Field(
+        default=None, description="Custom question set; omit to use evaluation/sample_eval_set.json"
+    )
+
+
+class QuestionResultResponse(BaseModel):
+    id: str
+    question: str
+    answerable: bool
+    skipped: bool
+    relevant_ranks: list[int]
+    precision: float
+    recall: float
+    reciprocal_rank: float
+    top_similarity: float | None
+    best_relevant_similarity: float | None
+    passes_threshold: bool
+
+
+class EvaluationReportResponse(BaseModel):
+    k: int
+    similarity_threshold: float
+    num_questions: int
+    num_answerable: int
+    num_unanswerable: int
+    num_skipped: int = Field(description="Answerable questions whose evidence documents aren't indexed")
+    precision_at_k: float
+    recall_at_k: float
+    mrr: float
+    hit_rate: float
+    answerable_coverage: float
+    unanswerable_rejected: float
+    per_question: list[QuestionResultResponse]

@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase K (Next.js frontend) complete — the full application works end to end in the browser (real LLM answers need an `OPENAI_API_KEY` with credits). Next: Phase L (Testing & evaluation).
+> **Status:** Phase L (Testing & evaluation) complete — retrieval is measured on a labelled question set, 340 backend tests (+ 5 real-model tests) and an end-to-end browser test pass. Next: Phase M (Final docs & deployment prep). Real LLM answers need an `OPENAI_API_KEY` with credits.
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start
@@ -244,9 +244,12 @@ rag/
 │   │   ├── inspect_extraction.py   # Print raw vs cleaned text per section for any file
 │   │   ├── inspect_chunks.py       # Print chunks, metadata and overlaps for any file
 │   │   ├── embedding_demo.py       # Tokens, a real vector, and cosine similarities between sentences
-│   │   └── ask.py                  # Full RAG flow for one question: retrieval, context, prompt, answer
+│   │   ├── ask.py                  # Full RAG flow for one question: retrieval, context, prompt, answer
+│   │   └── evaluate.py             # Chunk-size / threshold experiment on an isolated in-memory index
 │   ├── evaluation/
-│   │   └── sample_eval_set.json    # Hand-labelled questions → expected chunk/page IDs
+│   │   ├── build_corpus.py         # Generates the evaluation corpus (PDF, DOCX, XLSX, TXT)
+│   │   ├── corpus/                 # Four fictional company documents
+│   │   └── sample_eval_set.json    # 34 labelled questions: evidence = filename + phrase
 │   ├── storage/                    # Uploaded original files (git-ignored)
 │   ├── chroma_db/                  # ChromaDB persistent data (git-ignored)
 │   ├── data/                       # SQLite database file app.db (git-ignored)
@@ -290,7 +293,8 @@ rag/
     │   └── settings/               # SettingsView, SettingField
     ├── hooks/                      # useApi (fetch + derived loading + polling), useDocuments, useHealth
     ├── lib/                        # api.ts (typed client, ApiError, XHR upload progress), format.ts, utils.ts
-    └── types/                      # api.ts — TS types mirroring backend schemas
+    ├── types/                      # api.ts — TS types mirroring backend schemas
+    └── e2e/smoke.mjs               # End-to-end browser test (npm run e2e)
 ```
 
 ### Structural changes vs. the suggested layout (and why)
@@ -1101,7 +1105,7 @@ Message list sent to the API: `[system, ...last N history messages (user/assista
 `generation_service.generate_answer()`:
 1. `build_context()` (Phase 9). **If no chunk passed the threshold, return `NOT_FOUND_ANSWER` immediately — the LLM is not called** (cheaper, faster, and no chance of an answer from general knowledge). This path works even without an API key.
 2. `build_messages()` → `[system, …history, user(context + question)]`.
-3. `provider.generate(messages)` → `client.chat.completions.create(model=..., messages=..., temperature=..., max_completion_tokens=...)`. The client is created with `timeout=LLM_TIMEOUT_SECONDS` and `max_retries=2`, so the SDK retries connection errors, 429s and 5xx with exponential backoff before raising. Logs `llm_call_completed` (model, tokens, finish reason, latency).
+3. `provider.generate(messages)` → `client.chat.completions.create(model=..., messages=..., temperature=..., max_completion_tokens=...)`. The client is created with `timeout=LLM_TIMEOUT_SECONDS` and the SDK's own retries **off** (`max_retries=0`); `_create_with_retries()` retries *transient* errors — timeouts, connection errors, 5xx and genuine rate limits — up to twice, waiting 1 s then 2 s. Permanent errors (bad key, unknown model, bad request, **no credit**) fail immediately. *Why not the SDK's retries:* they treat every 429 alike, so an out-of-credit error was retried twice for nothing — measured 4.5 s → 2.3 s with one call after the change. Logs `llm_call_completed` (model, tokens, finish reason, latency).
 4. `extract_citations()` collects the `[Source N]` numbers the answer actually uses (invented numbers like `[Source 7]` with only 3 sources are ignored). `GeneratedAnswer.found` is `False` when the answer starts with the fixed not-found sentence.
 
 **See it:** `python scripts/ask.py "your question" --show-prompt` prints retrieval scores, the context, the exact messages, and (with a key) the answer, token usage, latency and cited sources.
@@ -1118,7 +1122,7 @@ Message list sent to the API: `[system, ...last N history messages (user/assista
 | `OPENAI_API_KEY` missing | App still starts; upload/search work; questions with no relevant chunks still get the not-found answer; otherwise `503 LLM_NOT_CONFIGURED`. Settings page shows status. |
 | `AuthenticationError` (401) | `502 LLM_ERROR` "LLM authentication failed — check OPENAI_API_KEY." |
 | `PermissionDeniedError` (403) / `NotFoundError` (404) | `502 LLM_ERROR` "no access to the model" / "model was not found. Check OPENAI_MODEL." |
-| `RateLimitError` (429) | after SDK retries, `429 LLM_RATE_LIMITED` — **unless** the account is out of credit: then `429 LLM_QUOTA_EXCEEDED` "The OpenAI account has no remaining credits." (waiting won't help). Observed for real (Dec 2026): `code="credit_balance_exhausted"`, `type="insufficient_quota"` — older responses used `code="insufficient_quota"`, so both fields are checked. A test reproduces the exact real error shape. |
+| `RateLimitError` (429) | after 2 retries, `429 LLM_RATE_LIMITED` — **unless** the account is out of credit: then `429 LLM_QUOTA_EXCEEDED` "The OpenAI account has no remaining credits." (waiting won't help). Observed for real (Dec 2026): `code="credit_balance_exhausted"`, `type="insufficient_quota"` — older responses used `code="insufficient_quota"`, so both fields are checked. A test reproduces the exact real error shape. |
 | `APITimeoutError` | `504 LLM_TIMEOUT` (checked before `APIConnectionError`, its parent class) |
 | `APIConnectionError` | `502 LLM_ERROR` "Could not reach the LLM provider." |
 | `BadRequestError` (400, e.g. context too long) | Shouldn't happen thanks to the Phase 9 budget; `502 LLM_ERROR` with the provider's message. |
@@ -1337,61 +1341,88 @@ We measure retrieval quality with a small labelled evaluation set and standard m
 "It seems to work" is not evidence. Changing chunk size from 800 to 400 might help or hurt — metrics tell us which. Measuring retrieval separately from generation tells us *which half* of RAG to fix.
 
 **Technology**
-NumPy/pure Python for metrics; JSON evaluation set; `evaluation_service`; Settings page.
+Pure Python for the metrics; a JSON evaluation set; a generated evaluation corpus; `evaluation_service`; the real pipeline for indexing.
 
 **Input**
-`evaluation/sample_eval_set.json`:
+1. **Evaluation corpus** — `backend/evaluation/corpus/`, built by `python evaluation/build_corpus.py`: four fictional company documents ("Northwind Labs") in four formats — `employee_handbook.pdf` (6 pages: hours/remote work, leave, sick & parental leave, expenses, code of conduct), `it_security_guide.docx` (5 headed sections), `benefits_2026.xlsx` (2 sheets), `office_guide.txt` (one long multi-topic section, on purpose).
+2. **Labelled questions** — `backend/evaluation/sample_eval_set.json`: 34 questions, 28 answerable and 6 not answerable from the documents. Most are **paraphrased** ("Can unused holiday be moved to next year?" vs. "unused days may be carried over"), so semantic search is tested rather than keyword overlap:
 ```json
-[
-  { "question": "How many vacation days can be carried over?",
-    "relevant": [ { "filename": "employee_handbook.pdf", "page_number": 4 } ] },
-  { "question": "Who approves leave requests?",
-    "relevant": [ { "filename": "employee_handbook.pdf", "page_number": 4 } ] }
-]
+{"id": "leave-carry", "question": "Can unused holiday be moved to next year?",
+ "evidence": [{"filename": "employee_handbook.pdf", "contains": "Up to five unused days may be carried over"}]},
+{"id": "na-capital", "question": "What is the capital of France?", "evidence": []}
 ```
-Relevance is labelled at **page level** (more robust than chunk IDs, which change when chunk size changes). A retrieved chunk is relevant if its `(filename, page_number)` is in the list.
+Relevance is labelled with **evidence** — a filename plus a phrase that must appear in the retrieved chunk (case- and whitespace-insensitive) — instead of chunk IDs or page numbers. Chunk IDs change whenever the chunk size changes and DOCX/TXT have no pages; facts don't change, so the same labels work for every configuration. Every evidence phrase was verified to exist in the extracted, cleaned text.
 
-**Output**
+**Output** (`POST /api/evaluation/run`, abbreviated)
 ```json
-{ "k": 5, "num_questions": 20, "precision_at_k": 0.42, "recall_at_k": 0.90, "mrr": 0.81,
-  "per_question": [ { "question": "...", "ranks_of_relevant": [1, 3], "precision": 0.4, "recall": 1.0, "reciprocal_rank": 1.0 } ] }
+{ "k": 5, "similarity_threshold": 0.3, "num_questions": 34, "num_answerable": 28, "num_unanswerable": 6, "num_skipped": 0,
+  "precision_at_k": 0.2, "recall_at_k": 1.0, "mrr": 0.954, "hit_rate": 1.0,
+  "answerable_coverage": 0.929, "unanswerable_rejected": 0.667,
+  "per_question": [ { "id": "core-hours", "relevant_ranks": [5], "precision": 0.2, "recall": 1.0,
+                      "reciprocal_rank": 0.2, "best_relevant_similarity": 0.284, "passes_threshold": false, "...": "..." } ] }
 ```
 
 **How it works internally**
-For each question in the eval set: embed it → `retrieval_service.retrieve(top_k=K, threshold=0)` (threshold disabled so we measure ranking quality itself) → mark each result relevant/irrelevant → compute the metrics below → average across questions.
+For each question: `search(question, k)` → top-k chunks with similarities (retrieved with threshold 0, so ranking quality is measured on its own) → mark each chunk relevant if it matches any evidence item → compute the metrics → average over questions. The threshold is then applied *by the evaluator* to compute the two threshold metrics. `evaluate()` takes the search function as a parameter, so the same code scores the live index (API) and isolated experiment indexes (script).
 
 **Metrics — definitions and worked example**
 
-Suppose for one question the top 5 results are `[✓, ✗, ✓, ✗, ✗]` and there are 3 relevant items in total.
+Suppose for one question the top 5 results are `[✓, ✗, ✓, ✗, ✗]` and there are 3 evidence items, 2 of which were found.
 
-- **Precision@K** — of the K results, what fraction is relevant? `2 / 5 = 0.40`. High precision = little noise in the context.
-- **Recall@K** — of all relevant items, what fraction appears in the top K? `2 / 3 = 0.67`. High recall = the evidence is there for the LLM to use. For RAG, recall is usually the more important retrieval metric.
+- **Precision@K** — of the K results, what fraction is relevant? `2 / 5 = 0.40`. High precision = little noise in the context. *Ceiling:* when a question has a single relevant chunk, the best possible P@5 is 1/5 = 0.20 — which is why P@5 ≈ 0.20 below is not a bad score.
+- **Recall@K** — of the evidence items, what fraction appears in the top K? `2 / 3 = 0.67`. High recall = the evidence is there for the LLM to use. For RAG, recall is usually the more important retrieval metric.
 - **MRR (Mean Reciprocal Rank)** — for each question, `1 / rank of the first relevant result` (0 if none), averaged over questions. Here the first ✓ is at rank 1 → `1.0`. If questions had first-relevant ranks 1, 3 and none: `MRR = (1 + 1/3 + 0) / 3 = 0.44`. High MRR = the best evidence is near the top.
+- **Hit rate** — share of answerable questions with *any* relevant chunk in the top K.
+- **Answerable coverage** — share of answerable questions whose relevant chunk *also passes the similarity threshold*, i.e. actually reaches the LLM. Retrieved-but-below-threshold evidence is lost.
+- **Unanswerable rejected** — share of unanswerable questions where *nothing* passes the threshold (the LLM isn't called; honest "not found").
 
-Each metric is averaged over all questions.
+Retrieval metrics are averaged over answerable questions (skipped ones excluded); all formulas are unit-tested with these worked examples.
 
-**Answer evaluation (basic)**
-- *Not-found correctness*: include questions whose answer is deliberately not in the documents; check the answer contains the fallback sentence.
-- *Citation presence*: answer contains at least one valid `[Source N]`.
-- *Manual review*: a script prints question / answer / sources side by side for human grading. (LLM-as-judge faithfulness scoring is future work.)
+**Answer evaluation**
+Retrieval metrics need no LLM. Answer quality does: *not-found correctness* (unanswerable questions should get the fixed not-found sentence) and *citation presence* (answers should cite a valid `[Source N]`) are checkable from the stored messages once LLM answers exist. Because the OpenAI account used during development had no credits, these are not yet measured — the threshold metrics above cover the part that doesn't need the LLM. LLM-as-judge faithfulness scoring remains future work.
 
 **Inspection tools**
 - **Chunk viewer** — `GET /api/documents/{id}/chunks`: every chunk with index, page, char count, text (Documents page → "View chunks").
 - **Search debug** — `POST /api/evaluation/search`: raw retrieval results with Chroma distance, similarity, and NumPy-recomputed similarity — no LLM call.
 - **Retrieved context panel** in chat, including candidates below the threshold (greyed out).
+- **`scripts/evaluate.py --details`** — per-question ranks and similarities.
 
 **Configurable knobs** (Settings page, persisted): `chunk_size`, `chunk_overlap`, `top_k`, `similarity_threshold`, `max_context_tokens`, `chat_history_turns`. Chunk settings apply on next ingestion / re-index.
 
 **Backend module/function**
-- `services/evaluation_service.py::precision_at_k()`, `recall_at_k()`, `reciprocal_rank()`, `evaluate_retrieval(eval_set, k) -> EvaluationReport`
-- `api/routes/evaluation.py` — `POST /api/evaluation/run`, `POST /api/evaluation/search`
-- CLI: `python -m app.services.evaluation_service --k 5`
+- `services/evaluation_service.py::precision_at_k()`, `recall_at_k()`, `reciprocal_rank()`, `matches()`, `load_eval_set()`, `parse_eval_set()`, `evaluate_question()`, `evaluate(questions, search, *, k, threshold, indexed_filenames) -> EvaluationReport`
+- `api/routes/evaluation.py` — `POST /api/evaluation/run` (live index; optional custom `questions`, `k`, `similarity_threshold`), `POST /api/evaluation/search`
+- `scripts/evaluate.py` — the experiment: for each `size:overlap`, index the corpus through the real pipeline (extract → clean → chunk → embed → store) into a **temporary in-memory** ChromaDB, evaluate, print a comparison table and a threshold sweep. Never touches the real index. ~25 s for the default grid.
+- `evaluation/build_corpus.py` — regenerates the corpus.
 
 **Failure handling**
-Eval set file missing/invalid → `400` with a schema message. Questions referencing documents not uploaded are reported as `skipped`.
+Eval set file missing or malformed → `400 INVALID_EVAL_SET` with the expected schema. Answerable questions whose evidence documents aren't uploaded are reported as `skipped` (not failures) — so `POST /api/evaluation/run` is meaningful on any index.
 
-**Example**
-Baseline with `chunk_size=800`: Recall@5 = 0.90, MRR = 0.81. Experiment with `chunk_size=400`: Recall@5 = 0.85, MRR = 0.86. Smaller chunks put the best passage higher (MRR ↑) but split some answers across chunks (recall ↓). Results like these get recorded in this file during Phase L. *(Numbers illustrative.)*
+**Results** — `python scripts/evaluate.py` (all-MiniLM-L6-v2, k = 5, threshold 0.30, 34 questions):
+
+| size:overlap | chunks | > 256 tokens | P@5 | R@5 | MRR | hit rate | covered | rejected |
+|---|---|---|---|---|---|---|---|---|
+| 200:30 | 38 | 0 | 0.200 | 1.000 | 0.920 | 1.000 | **1.000** | 0.667 |
+| 300:50 | 27 | 0 | 0.200 | 0.964 | 0.929 | 0.964 | 0.964 | 0.667 |
+| 500:100 | 18 | 0 | 0.214 | 1.000 | 0.954 | 1.000 | 0.929 | 0.667 |
+| 800:150 *(default)* | 16 | 0 | 0.200 | 1.000 | 0.954 | 1.000 | 0.929 | 0.667 |
+| 1200:200 | 15 | 0 | 0.200 | 1.000 | **0.955** | 1.000 | 0.929 | 0.667 |
+
+Threshold sweep (1200:200; similar for the others): best relevant similarity of answerable questions — min 0.211, median 0.480; top similarity of unanswerable questions — max 0.467, median 0.251.
+
+| threshold | 0.20 | 0.25 | **0.30** | 0.35 | 0.40 | 0.45 |
+|---|---|---|---|---|---|---|
+| covered (answerable reach the LLM) | 1.000 | 0.964 | **0.929** | 0.893 | 0.786 | 0.571 |
+| rejected (unanswerable → no LLM call) | 0.500 | 0.500 | **0.667** | 0.667 | 0.833 | 0.833 |
+
+**What the numbers say**
+1. **Retrieval finds the evidence:** Recall@5 is ~1.0 at every chunk size — the relevant passage is almost always in the top 5, usually at rank 1 (MRR 0.92–0.95), despite paraphrased questions.
+2. **Chunk size barely matters on short, single-topic sections** (PDF pages, DOCX sections ≈ 300–500 characters each): at 500 and above every section is one chunk anyway. Very small chunks (200–300) rank slightly worse (MRR 0.92) — a chunk with half a thought competes with its neighbours.
+3. **It matters on long, multi-topic sections.** `office_guide.txt` is one 1,200-character section: *"Where can I charge my electric car?"* finds the right chunk at rank 1 in every configuration, but its similarity is 0.41 at size 300 and only **0.21–0.26 at size ≥ 500** — the EV-charging sentence is averaged with parking, visitors and kitchen rules, and the chunk falls below the threshold. This is the semantic-dilution effect from Phase 4, now measured, and the reason the smallest chunks have the best *coverage*.
+4. **The threshold separates off-topic, not near-topic, questions.** "Capital of France", "sourdough", "world cup" score 0.09–0.14 and are rejected. "When is the CEO's birthday?" (0.47, matches the handbook's welcome page) and "Can I bring my dog to the office?" (0.33–0.39, matches the office guide) look like company questions and pass any usable threshold — rejecting them would require 0.47+, which loses 40 %+ of real answers. For these, the LLM's grounding rule ("answer only from the context, otherwise say not found") is the safeguard, not the threshold.
+5. **The hard miss:** *"When do I have to be available for meetings?"* — the answer ("Core hours are 10:00 to 15:00, when everyone is expected to be available for meetings") ranks 4th–5th with similarity 0.28. A query/passage vocabulary mismatch this small model doesn't bridge well; hybrid search or a reranker (below) are the standard fixes.
+
+**Decisions:** the threshold stays at **0.30** — the best balance in the sweep (0.25 rejects fewer unanswerable questions without gaining much; 0.40 loses one in five real answers). The default chunk size stays at **800** for now: on this corpus 500 and 800 score the same, and the case for smaller chunks (long multi-topic sections, symbol-heavy text near the 256-token limit) argues for **500:100** as the better general default — a one-line change to `CHUNK_SIZE`/`CHUNK_OVERLAP`, left as an explicit decision. *Caveat:* 34 questions over 4 short documents is a small benchmark; a difference of one question is 3.6 percentage points.
 
 **Future improvements**
 | Improvement | What it adds |
@@ -1564,6 +1595,7 @@ EMBEDDING_PRELOAD=true          # load the model in a background thread at start
 
 # --- Vector store ---
 CHROMA_COLLECTION_NAME=documents   # 3-512 chars of [a-zA-Z0-9._-], alphanumeric at both ends
+CHROMA_PERSIST=true             # false = in-memory (tests/experiments only; data lost on restart)
 
 # --- Retrieval defaults ---
 TOP_K=5
@@ -1647,7 +1679,7 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `chunking_service` | Max size respected, overlap present, separator preference, metadata, invalid params | Pure-function tests |
 | `embedding_service` | Shape/dtype/normalisation, error mapping, shape guard, truncation warning (fake model); real tokenizer IDs, 384 dims, semantic ranking, bad model name (real model, marked `slow`) | `FakeEmbeddingModel` in `conftest.py` hashes words into 384 dims, so fast tests never download the model |
 | `vector_math` | Cosine on known vectors (the Phase 8 worked example) | Exact values |
-| `vector_store_service` + `retrieval_service` | Upsert/overwrite/delete roundtrip, ordering, batching, persistence after reopening, model-mismatch refusal, Chroma distance = 1 − NumPy cosine; (Phase H) threshold & document filter | Real ChromaDB: one folder per test session (opening a client costs seconds), a fresh collection per test |
+| `vector_store_service` + `retrieval_service` | Upsert/overwrite/delete roundtrip, ordering, batching, persistence after reopening, model-mismatch refusal, Chroma distance = 1 − NumPy cosine; (Phase H) threshold & document filter | Real ChromaDB **in memory** (`CHROMA_PERSIST=false`) with a fresh collection per test; two tests use the persistent client explicitly (data on disk, survives reopening) |
 | `context_service` | Dedup, token budget, labels | Pure-function tests |
 | `context_service` / `generation_service` / `llm_service` | Labels, dedup, budget, truncation; message structure, not-found path skips the LLM, citation parsing; OpenAI request parameters and error mapping with the SDK's real exception classes | Fake `LLMProvider`, fake OpenAI client; `pytest -m llm` makes one real API call if a key is configured |
 | `chat_service` + chat API | Sources/citations/usage persisted; prompt contents; not-found path skips the LLM; document filter; follow-up query expansion + history; **conversation isolation**; history-turn setting; failure → retry without duplicates; retrieval failure retryable; deleted-document citations; suggestions | `FakeLLM` in `conftest.py`, injected with `app.dependency_overrides[get_llm]`; it records every message list it receives |
@@ -1655,7 +1687,15 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `evaluation_service` | Precision@K / Recall@K / MRR on the worked examples | Exact values |
 | API | Upload → poll → ready → chat → delete happy path; error envelopes | `TestClient`, fake embedder + fake LLM for speed |
 
-Commands: `pytest` (fast suite — `slow` and `llm` tests are excluded by default in `pyproject.toml`), `pytest -m slow` (real embedding model, ~40 s), `pytest -m llm` (one real OpenAI call; skipped without a key). Frontend: `npm run lint` (ESLint incl. React Compiler rules) and `npm run build` (type check + production build) as the quality gate; browser walkthrough as described in §12.
+Commands: `pytest` (340 tests, ~70 s — `slow` and `llm` tests are excluded by default in `pyproject.toml`), `pytest -m slow` (real embedding model, 5 tests, ~15 s), `pytest -m llm` (one real OpenAI call; skipped without a key). Frontend: `npm run lint` (ESLint incl. React Compiler rules), `npm run build` (type check + production build), and **`npm run e2e`** — the end-to-end browser test below.
+
+| Layer | What we test | How |
+|---|---|---|
+| `evaluation_service` + `/api/evaluation/run` | Metric formulas (README worked examples), evidence matching, aggregation, skipped questions, threshold metrics, invalid eval sets | Fake search function; API with uploaded TXT |
+| LLM retries | Transient errors retried then succeed (3 calls); rate limit exhausts retries; quota / auth / bad request **not** retried (1 call) | Sequenced fake OpenAI client; backoff delays set to 0 |
+| End-to-end (`frontend/e2e/smoke.mjs`) | Real app in headless Chrome: dashboard ↔ backend, upload (3 corpus files + a fake PDF rejected inline), chunk viewer, settings validation + save, off-topic → not-found + retrieval panel, on-topic → answer with citation chips **or** inline LLM error with Retry, mobile + dark mode without overflow | `playwright-core` driving the system Chrome (`CHROME_PATH`); snapshots existing documents/conversations/settings first and deletes **only what it created** — verified: counts identical before and after |
+
+**Test speed** — measured, then fixed: the suite had grown to 3.5–6.5 minutes. Profiling showed the time in ChromaDB writes, each synced to disk (~0.5 s). Tests now use an in-memory ChromaDB (`CHROMA_PERSIST=false`; a benchmark showed ~40× faster writes) and SQLite uses `PRAGMA synchronous = NORMAL` — the standard, crash-safe setting with WAL mode (a power cut can lose the last commits, never corrupt the file), which also speeds up the real app. Result: **~6.5 min → ~70 s**, same 340 tests.
 
 ---
 
@@ -1694,5 +1734,5 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | ✅ Not-found path; error mapping; prompt verified with real retrieval. ⏳ Real-API grounded answer pending `OPENAI_API_KEY` |
 | **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | ✅ Multi-turn conversation via API with sources persisted; isolation test passes (real-API answers pending `OPENAI_API_KEY`) |
 | **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | ✅ Full flow works in the browser in light & dark mode and at mobile width; lint + `npm run build` pass |
-| **L** Testing & evaluation | Remaining unit/API tests, `evaluation_service.py`, sample eval set, `/api/evaluation/run` | Test suite green; metrics report produced and documented |
+| **L** Testing & evaluation | Remaining unit/API tests, `evaluation_service.py`, sample eval set, `/api/evaluation/run` | ✅ Test suite green (340 + 5 slow + e2e); metrics report produced and documented |
 | **M** Final docs & deployment prep | README polish (screenshots, final pass over this guide), run scripts, optional Docker Compose | Fresh clone → running app by following README |

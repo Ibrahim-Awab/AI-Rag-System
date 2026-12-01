@@ -20,6 +20,12 @@ from app.core.exceptions import (
 )
 from app.services.llm_service import OpenAIProvider, get_llm_provider
 
+@pytest.fixture(autouse=True)
+def no_retry_sleep(monkeypatch):
+    """Retries are tested for their COUNT; real backoff sleeps would only slow the suite."""
+    monkeypatch.setattr(OpenAIProvider, "RETRY_DELAYS", (0.0, 0.0))
+
+
 URL = "https://api.openai.com/v1/chat/completions"
 REQUEST = httpx2.Request("POST", URL)
 MESSAGES = [{"role": "user", "content": "Hi"}]
@@ -92,6 +98,59 @@ def test_error_mapping(error, expected_type, message_part):
     with pytest.raises(expected_type) as caught:
         provider.generate(MESSAGES)
     assert message_part.lower() in caught.value.message.lower()
+
+
+class SequenceCompletions(FakeCompletions):
+    """Raises the given errors in order, then succeeds."""
+
+    def __init__(self, errors):
+        super().__init__()
+        self.errors, self.calls = list(errors), 0
+
+    def create(self, **kwargs):
+        self.calls += 1
+        if self.errors:
+            self.error = self.errors.pop(0)
+        else:
+            self.error = None
+        return super().create(**kwargs)
+
+
+def provider_with_sequence(errors, monkeypatch):
+    provider, _ = provider_with()
+    completions = SequenceCompletions(errors)
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    return provider, completions
+
+
+def test_transient_errors_are_retried_then_succeed(monkeypatch):
+    provider, completions = provider_with_sequence(
+        [openai.APITimeoutError(request=REQUEST), status_error(openai.InternalServerError, 500)], monkeypatch
+    )
+    assert provider.generate(MESSAGES).answer == "Answer [Source 1]."
+    assert completions.calls == 3
+
+
+def test_rate_limit_retried_until_attempts_run_out(monkeypatch):
+    provider, completions = provider_with_sequence([status_error(openai.RateLimitError, 429)] * 5, monkeypatch)
+    with pytest.raises(LLMRateLimitError):
+        provider.generate(MESSAGES)
+    assert completions.calls == 3  # 1 attempt + 2 retries
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        status_error(openai.RateLimitError, 429, {"code": "credit_balance_exhausted", "type": "insufficient_quota"}),
+        status_error(openai.AuthenticationError, 401),
+        status_error(openai.BadRequestError, 400),
+    ],
+)
+def test_permanent_errors_are_not_retried(error, monkeypatch):
+    provider, completions = provider_with_sequence([error] * 3, monkeypatch)
+    with pytest.raises(Exception):
+        provider.generate(MESSAGES)
+    assert completions.calls == 1  # waiting can't fix these
 
 
 def test_status_codes_of_mapped_errors():

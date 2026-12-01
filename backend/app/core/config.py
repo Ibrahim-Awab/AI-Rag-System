@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     embedding_preload: bool = True
 
     # --- Vector store ---
+    # false = in-memory store, lost on restart. Only for tests/experiments: it skips
+    # the disk sync that makes every write ~0.5 s (measured ~40x faster).
+    chroma_persist: bool = True
     # ChromaDB's naming rule: 3-512 characters from [a-zA-Z0-9._-], starting and ending alphanumeric.
     chroma_collection_name: str = Field(
         default="documents", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,510}[a-zA-Z0-9]$"

@@ -101,6 +101,9 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(db_path, check_same_thread=False, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    # With WAL (set in init_db), NORMAL skips one disk sync per commit. Still crash-safe:
+    # a power cut can lose the last few commits, but never corrupts the database.
+    connection.execute("PRAGMA synchronous = NORMAL")
     return connection
 
 

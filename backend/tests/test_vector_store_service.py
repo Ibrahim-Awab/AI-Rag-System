@@ -22,6 +22,12 @@ def unit_vectors(n: int, dims: int = 8, seed: int = 0) -> np.ndarray:
     return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
 
+def test_persistent_mode_writes_to_disk(settings, tmp_path):
+    settings = settings.model_copy(update={"chroma_persist": True, "chroma_dir": tmp_path / "chroma"})
+    vector_store_service.add_chunks(make_chunks("doc1", 2), unit_vectors(2), settings)
+    assert any((tmp_path / "chroma").iterdir())  # SQLite + index files on disk
+
+
 def test_collection_uses_cosine_and_records_the_model(settings):
     collection = vector_store_service.get_collection(settings)
     assert collection.metadata["hnsw:space"] == "cosine"
@@ -72,7 +78,8 @@ def test_chunk_embedding_count_mismatch(settings):
         vector_store_service.add_chunks(make_chunks("doc1", 3), unit_vectors(2), settings)
 
 
-def test_data_survives_reopening(settings, monkeypatch):
+def test_data_survives_reopening(settings, tmp_path, monkeypatch):
+    settings = settings.model_copy(update={"chroma_persist": True, "chroma_dir": tmp_path / "chroma"})
     vector_store_service.add_chunks(make_chunks("doc1", 5), unit_vectors(5), settings)
     monkeypatch.setattr(vector_store_service, "_clients", {})  # forget our client, as after a restart
     assert vector_store_service.count(settings) == 5

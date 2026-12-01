@@ -39,7 +39,7 @@ DISTANCE_FUNCTION = "cosine"
 # we stay well below it.
 UPSERT_BATCH_SIZE = 500
 
-_clients: dict[Path, object] = {}
+_clients: dict[tuple[Path, bool], object] = {}
 _client_lock = threading.Lock()
 
 
@@ -53,19 +53,26 @@ class StoredChunk:
     embedding: np.ndarray | None = None
 
 
-def _get_client(chroma_dir: Path):
-    """One PersistentClient per directory for the whole process."""
+def _get_client(chroma_dir: Path, persist: bool = True):
+    """
+    One client per (directory, mode) for the whole process.
+
+    persist=True  -> PersistentClient: data on disk in `chroma_dir`, survives restarts.
+    persist=False -> EphemeralClient: in memory only (tests, experiments).
+    """
+    key = (chroma_dir, persist)
     with _client_lock:
-        if chroma_dir not in _clients:
+        if key not in _clients:
             import chromadb
             from chromadb.config import Settings as ChromaSettings
 
-            chroma_dir.mkdir(parents=True, exist_ok=True)
-            _clients[chroma_dir] = chromadb.PersistentClient(
-                path=str(chroma_dir),
-                settings=ChromaSettings(anonymized_telemetry=False),  # no usage data sent anywhere
-            )
-        return _clients[chroma_dir]
+            chroma_settings = ChromaSettings(anonymized_telemetry=False)  # no usage data sent anywhere
+            if persist:
+                chroma_dir.mkdir(parents=True, exist_ok=True)
+                _clients[key] = chromadb.PersistentClient(path=str(chroma_dir), settings=chroma_settings)
+            else:
+                _clients[key] = chromadb.EphemeralClient(settings=chroma_settings)
+        return _clients[key]
 
 
 def get_collection(settings: Settings):
@@ -78,7 +85,7 @@ def get_collection(settings: Settings):
     was built, we refuse to use it instead of returning meaningless results.
     """
     try:
-        collection = _get_client(settings.chroma_dir).get_or_create_collection(
+        collection = _get_client(settings.chroma_dir, settings.chroma_persist).get_or_create_collection(
             name=settings.chroma_collection_name,
             metadata={
                 "hnsw:space": DISTANCE_FUNCTION,

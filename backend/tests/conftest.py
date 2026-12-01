@@ -114,6 +114,7 @@ def settings(tmp_path: Path, shared_chroma_dir: Path) -> Settings:
         storage_dir=tmp_path / "storage",
         chroma_dir=shared_chroma_dir,
         chroma_collection_name=f"test_{uuid.uuid4().hex}",  # a fresh, empty collection per test
+        chroma_persist=False,  # in-memory: ~40x faster writes; persistence has its own tests
         sqlite_path=tmp_path / "data" / "app.db",
         openai_api_key="",  # explicit, in case the developer's shell exports one
         embedding_preload=False,  # never load the real model in fast tests
