@@ -81,7 +81,7 @@ def get_collection(settings: Settings):
 
     The embedding model's name is stored in the collection's metadata. Vectors
     from different models live in different "spaces" and can't be compared
-    (README, Phase 7), so if the configured model changed since the collection
+    (docs/technical-guide.md, Phase 7), so if the configured model changed since the collection
     was built, we refuse to use it instead of returning meaningless results.
     """
     try:
@@ -91,7 +91,7 @@ def get_collection(settings: Settings):
                 "hnsw:space": DISTANCE_FUNCTION,
                 "embedding_model": settings.embedding_model_name,
             },
-            embedding_function=None,  # we always pass our own embeddings (README D4)
+            embedding_function=None,  # we always pass our own embeddings (technical guide, decision D4)
         )
     except Exception as exc:
         logger.exception("vector_store_unavailable")

@@ -2,7 +2,7 @@
 Phase 4 — Text chunking.
 
 Splits cleaned sections into overlapping chunks of at most `chunk_size`
-characters. Why not embed whole documents? (see README, Phase 4)
+characters. Why not embed whole documents? (see docs/technical-guide.md, Phase 4)
   - all-MiniLM-L6-v2 reads at most 256 tokens (~1,000 characters); the rest
     would be silently cut off and never be searchable,
   - one vector for many topics is a blurry average that matches no question well,

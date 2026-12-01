@@ -37,7 +37,7 @@ def upload_document(
 ) -> DocumentResponse:
     """Upload one file. Returns immediately with status "processing"; poll GET /documents/{id}."""
     record = document_service.create_document(file.file, file.filename, db, settings)
-    # Runs after the response has been sent (see D2 in the README).
+    # Runs after the response has been sent (see decision D2 in docs/technical-guide.md).
     background_tasks.add_task(document_service.process_document, record.id, settings)
     return DocumentResponse.model_validate(record)
 

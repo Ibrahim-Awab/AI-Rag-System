@@ -32,27 +32,45 @@ logger = logging.getLogger(__name__)
 DUPLICATE_OVERLAP_RATIO = 0.9
 
 
+# Rough English average, used only if the real tokenizer is unavailable.
+_CHARS_PER_TOKEN_ESTIMATE = 4
+
+
 @lru_cache
 def _encoding(model: str):
     """
-    The tokenizer OpenAI uses for `model`. tiktoken knows current model names;
-    for unknown/new names fall back to o200k_base (used by the GPT-4o family).
+    The tokenizer OpenAI uses for `model`, or None if it can't be loaded.
+
+    tiktoken knows current model names; for unknown/new names we use o200k_base
+    (the GPT-4o family's encoding). On first use tiktoken DOWNLOADS the encoding
+    file — without network access that fails, and token counting must not take
+    the whole chat request down with it (found while testing the Docker image),
+    so callers fall back to an estimate. The result, including None, is cached.
     """
     import tiktoken
 
     try:
-        return tiktoken.encoding_for_model(model)
-    except KeyError:
-        return tiktoken.get_encoding("o200k_base")
+        try:
+            return tiktoken.encoding_for_model(model)
+        except KeyError:
+            return tiktoken.get_encoding("o200k_base")
+    except Exception as exc:  # network error, corrupt cache, ...
+        logger.warning("tokenizer_unavailable_using_estimate", extra={"model": model, "error": repr(exc)})
+        return None
 
 
 def count_tokens(text: str, model: str = "gpt-4o-mini") -> int:
     """Number of LLM tokens in `text` (NOT the same tokenizer as the embedding model)."""
-    return len(_encoding(model).encode(text))
+    encoding = _encoding(model)
+    if encoding is None:
+        return max(1, len(text) // _CHARS_PER_TOKEN_ESTIMATE) if text else 0
+    return len(encoding.encode(text))
 
 
 def _truncate_to_tokens(text: str, max_tokens: int, model: str) -> str:
     encoding = _encoding(model)
+    if encoding is None:
+        return text[: max_tokens * _CHARS_PER_TOKEN_ESTIMATE].rstrip() + " …"
     return encoding.decode(encoding.encode(text)[:max_tokens]).rstrip() + " …"
 
 

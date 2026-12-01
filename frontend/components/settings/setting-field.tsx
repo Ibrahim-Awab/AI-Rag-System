@@ -49,7 +49,8 @@ export function SettingField({
             className="w-24 text-right tabular-nums"
             aria-invalid={!!error}
           />
-          {spec.unit && <span className="w-12 text-xs text-muted-foreground">{spec.unit}</span>}
+          {/* Always reserve the unit column, so inputs line up even for unit-less fields. */}
+          <span className="w-12 text-xs text-muted-foreground">{spec.unit}</span>
         </div>
       </div>
       <Slider

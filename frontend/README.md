@@ -9,4 +9,4 @@ npm run dev                        # http://localhost:3000
 ```
 
 Architecture, design decisions and the full RAG pipeline are documented in the
-[project README](../README.md) (see §12 Frontend Design).
+[technical guide](../docs/technical-guide.md) (see §12 Frontend Design).

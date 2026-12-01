@@ -39,7 +39,7 @@ from app.core.exceptions import ExtractionError
 logger = logging.getLogger(__name__)
 
 # A PDF averaging fewer extracted characters per page than this is almost
-# certainly scanned images with no text layer (see "Scanned PDFs" in the README).
+# certainly scanned images with no text layer (see "Scanned PDFs" in docs/technical-guide.md).
 MIN_CHARS_PER_PDF_PAGE = 20
 
 

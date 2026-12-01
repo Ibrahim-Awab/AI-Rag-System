@@ -74,7 +74,8 @@ try {
     if (docs.some((d) => d.status === "failed")) throw new Error("a test document failed to process");
     await page.waitForTimeout(1000);
   }
-  await page.getByText("office_guide.txt").filter({ visible: true }).waitFor();
+  // .first(): right after uploading, the name is also in the upload progress list for a few seconds.
+  await page.getByText("office_guide.txt").filter({ visible: true }).first().waitFor();
   await shot("02-documents");
   step("upload: 3 documents processed to Ready, fake PDF rejected inline");
 
@@ -122,7 +123,7 @@ try {
   const dark = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "dark", isMobile: true, hasTouch: true });
   const mobile = await dark.newPage();
   await mobile.goto(`${APP}/documents`);
-  await mobile.getByText("office_guide.txt").filter({ visible: true }).waitFor();
+  await mobile.getByText("office_guide.txt").filter({ visible: true }).first().waitFor();
   if (await mobile.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("horizontal overflow on mobile");
   await mobile.screenshot({ path: join(SHOTS, "07-mobile-dark.png") });
   step("mobile width + dark mode, no horizontal overflow");

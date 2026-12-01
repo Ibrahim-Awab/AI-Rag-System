@@ -1,4 +1,4 @@
-"""Cosine similarity by hand — including the worked example from the README (Phase 8)."""
+"""Cosine similarity by hand — including the worked example from the technical guide (Phase 8)."""
 
 import numpy as np
 import pytest
@@ -11,7 +11,7 @@ from app.utils.vector_math import (
     l2_norm,
 )
 
-# README worked example: a query, a leave-policy chunk and a parking-policy chunk.
+# Technical-guide worked example: a query, a leave-policy chunk and a parking-policy chunk.
 Q = np.array([0.6, 0.8, 0.0])
 A = np.array([0.5, 0.7, 0.1])
 B = np.array([0.0, 0.2, 0.9])

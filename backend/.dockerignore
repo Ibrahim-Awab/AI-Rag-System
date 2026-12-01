@@ -1,0 +1,10 @@
+# Never send secrets or local data into the image build.
+.env
+.venv/
+data/
+storage/
+chroma_db/
+tests/
+.pytest_cache/
+**/__pycache__/
+*.pyc

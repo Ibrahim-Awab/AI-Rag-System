@@ -1,4 +1,4 @@
-"""Phase 14 — evaluation metrics (README worked examples), matching, aggregation, and the API."""
+"""Phase 14 — evaluation metrics (technical-guide worked examples), matching, aggregation, and the API."""
 
 import pytest
 
@@ -19,7 +19,7 @@ from app.services.evaluation_service import (
 from tests.sample_files import make_txt
 
 
-# --- Metrics: the worked examples from README Phase 14 ------------------------------------------
+# --- Metrics: the worked examples from the technical guide, Phase 14 ------------------------------------------
 
 def test_readme_worked_example():
     flags = [True, False, True, False, False]          # top 5 = [✓, ✗, ✓, ✗, ✗]

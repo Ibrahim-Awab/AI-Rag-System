@@ -1,0 +1,45 @@
+# Run the whole app with Docker:
+#   cp backend/.env.example backend/.env    # optional: set OPENAI_API_KEY
+#   docker compose up --build               # http://localhost:3000
+#
+# Data (SQLite, uploads, vectors) lives in named volumes and survives
+# restarts; `docker compose down -v` deletes it.
+services:
+  backend:
+    build:
+      context: ./backend
+      # Builds download packages. On hosts using systemd-resolved (most Ubuntu
+      # installs) DNS fails on Docker's default build network; the host network
+      # avoids that. Running containers need no internet: the model is baked in.
+      network: host
+    env_file:
+      - path: ./backend/.env       # OPENAI_API_KEY and other settings; optional
+        required: false
+    environment:
+      CORS_ORIGINS: http://localhost:3000
+    ports:
+      - "8000:8000"
+    volumes:
+      - rag-data:/app/data
+      - rag-storage:/app/storage
+      - rag-chroma:/app/chroma_db
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      network: host
+      args:
+        # Baked into the browser bundle: the backend URL as seen from your browser.
+        NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  rag-data:
+  rag-storage:
+  rag-chroma:

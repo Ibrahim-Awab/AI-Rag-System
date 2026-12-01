@@ -8,7 +8,7 @@ import pytest
 from app.services.chunking_service import Chunk, chunk_sections, split_text
 from app.services.extraction_service import ExtractedSection
 
-README_EXAMPLE = (
+GUIDE_EXAMPLE = (
     "Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. "
     "Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in "
     "advance via the HR portal. Managers approve requests within 3 working days."
@@ -36,8 +36,8 @@ def make_text(seed: int, paragraphs: int = 8) -> str:
 
 # --- Basics ------------------------------------------------------------------------------
 
-def test_readme_example():
-    assert split_text(README_EXAMPLE, chunk_size=200, chunk_overlap=50) == [
+def test_guide_example():
+    assert split_text(GUIDE_EXAMPLE, chunk_size=200, chunk_overlap=50) == [
         "Annual Leave\n\nEmployees are entitled to 25 days of paid annual leave per calendar year. "
         "Unused days (max 5) may be carried over.",
         "Unused days (max 5) may be carried over. Requests must be submitted at least two weeks in "
@@ -152,7 +152,7 @@ def test_no_overlap_when_next_piece_fills_the_chunk():
 
 
 def test_overlap_prefers_sentence_start():
-    chunks = split_text(README_EXAMPLE, 200, 50)
+    chunks = split_text(GUIDE_EXAMPLE, 200, 50)
     assert chunks[1].startswith("Unused days")  # begins at a sentence, not mid-sentence
 
 

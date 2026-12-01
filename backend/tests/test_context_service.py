@@ -66,3 +66,23 @@ def test_empty_input():
 
 def test_count_tokens_with_unknown_model_falls_back():
     assert count_tokens("Employees are entitled to 25 days of paid annual leave.", "some-future-model") == 12
+
+
+def test_unavailable_tokenizer_falls_back_to_an_estimate(monkeypatch):
+    """Offline, tiktoken can't download its encoding: counting must degrade, not crash the request."""
+    import tiktoken
+
+    from app.services import context_service
+
+    def offline(*args, **kwargs):
+        raise ConnectionError("Temporary failure in name resolution")
+
+    context_service._encoding.cache_clear()
+    monkeypatch.setattr(tiktoken, "encoding_for_model", offline)
+    monkeypatch.setattr(tiktoken, "get_encoding", offline)
+    try:
+        assert count_tokens("x" * 400, "gpt-4o-mini") == 100          # ~4 characters per token
+        context = build_context([chunk(0, "word " * 2000)], max_context_tokens=100)
+        assert context.sources[0].truncated and context.token_count <= 100
+    finally:
+        context_service._encoding.cache_clear()  # don't leak the fallback into other tests

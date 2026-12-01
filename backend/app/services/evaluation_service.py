@@ -24,7 +24,7 @@ Plus two threshold metrics, because the threshold decides what reaches the LLM:
     unanswerable rejected — share of unanswerable questions where NOTHING passes
                             (no LLM call, honest "not found")
 
-Worked example (README Phase 14): top 5 = [✓, ✗, ✓, ✗, ✗] with 3 evidence items,
+Worked example (docs/technical-guide.md, Phase 14): top 5 = [✓, ✗, ✓, ✗, ✗] with 3 evidence items,
 2 of them found → Precision@5 = 2/5 = 0.40, Recall@5 = 2/3 = 0.67, RR = 1/1 = 1.0.
 """
 
