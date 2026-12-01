@@ -282,3 +282,18 @@ def test_failed_vector_delete_keeps_the_document(client, settings, monkeypatch):
     monkeypatch.setattr(vector_store_service, "delete_document_chunks", broken)
     assert client.delete(f"/api/documents/{doc_id}").status_code == 503
     assert client.get(f"/api/documents/{doc_id}").status_code == 200  # still there, user can retry
+
+
+def test_dashboard_stats(client, fake_embedding_model, monkeypatch):
+    empty = client.get("/api/documents/stats").json()
+    assert empty["total_documents"] == 0 and empty["recent_activity"] == []
+
+    ready = upload(client, "policy.txt", make_txt(LONG_TEXT)).json()["id"]
+    monkeypatch.setattr(fake_embedding_model, "encode", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    upload(client, "broken.txt", make_txt("will fail to embed"))
+
+    stats = client.get("/api/documents/stats").json()
+    assert (stats["total_documents"], stats["ready_documents"], stats["failed_documents"]) == (2, 1, 1)
+    assert stats["total_chunks"] == client.get(f"/api/documents/{ready}").json()["chunk_count"]
+    kinds = [a["kind"] for a in stats["recent_activity"]]
+    assert kinds == ["document_failed", "document_ready"]  # newest first

@@ -1,9 +1,11 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase J (Chat & source citations) complete — the backend is feature-complete (a real-API answer needs `OPENAI_API_KEY`). Next: Phase K (Next.js frontend).
+> **Status:** Phase K (Next.js frontend) complete — the full application works end to end in the browser (real LLM answers need an `OPENAI_API_KEY` with credits). Next: Phase L (Testing & evaluation).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
-## Quick Start (backend)
+## Quick Start
+
+### Backend
 
 Requirements: Python 3.12, and on Debian/Ubuntu the venv module: `sudo apt install python3.12-venv`.
 
@@ -20,6 +22,21 @@ cp .env.example .env          # then set OPENAI_API_KEY (optional until Phase I)
 uvicorn app.main:app --reload # API on http://localhost:8000, docs at /docs
 pytest                        # run the test suite
 ```
+
+### Frontend
+
+Requirements: Node.js 20+ (developed with Node 24). Start the backend first.
+
+```bash
+cd frontend
+npm install
+cp .env.local.example .env.local   # NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
+npm run dev                        # http://localhost:3000
+# production: npm run build && npm run start
+npm run lint                       # ESLint (incl. React Compiler rules)
+```
+
+**API key:** put `OPENAI_API_KEY` in **`backend/.env`** — never in `.env.example`, which is committed to git.
 
 ---
 
@@ -247,29 +264,33 @@ rag/
 │       ├── test_evaluation_service.py
 │       └── test_api.py
 │
-└── frontend/
-    ├── package.json
+└── frontend/                       # Next.js 16 (App Router) + React 19 + Tailwind 4 + shadcn/ui
+    ├── package.json                # exact-pinned dependencies (+ package-lock.json)
+    ├── components.json             # shadcn/ui config (style radix-nova, Lucide icons)
     ├── .env.local.example          # NEXT_PUBLIC_API_BASE_URL
     ├── app/
-    │   ├── layout.tsx              # Root layout: ThemeProvider, Sidebar, Toaster
+    │   ├── layout.tsx              # Root layout: ThemeProvider, sidebar, mobile header, Toaster
+    │   ├── globals.css             # Tailwind + theme tokens (indigo accent, success/warning)
     │   ├── page.tsx                # Dashboard
     │   ├── documents/page.tsx      # Upload + library
-    │   ├── chat/page.tsx           # Chat (new conversation)
+    │   ├── chat/layout.tsx         # Conversation list, shared by both chat routes
+    │   ├── chat/page.tsx           # New conversation
     │   ├── chat/[conversationId]/page.tsx  # Existing conversation
-    │   └── settings/page.tsx       # Retrieval settings, model info
+    │   ├── settings/page.tsx       # Retrieval settings, model info
+    │   └── not-found.tsx
     ├── components/
-    │   ├── ui/                     # shadcn/ui generated components
-    │   ├── layout/                 # Sidebar, Header, ThemeToggle, MobileNav
-    │   ├── dashboard/              # StatCard, RecentActivity, QuickUpload
-    │   ├── documents/              # UploadDropzone, DocumentTable, StatusBadge, ChunkViewerSheet
-    │   ├── chat/                   # MessageList, MessageBubble, ChatInput, SourceCitations,
-    │   │                           # RetrievedContextPanel, DocumentFilter, SuggestedQuestions,
-    │   │                           # ConversationList
-    │   └── settings/               # RetrievalSettingsForm, ModelInfoCard
-    ├── hooks/                      # useDocuments (with polling), useChat, useSettings, useHealth
-    ├── lib/                        # api.ts (typed fetch client + error parsing), utils.ts, format.ts
-    ├── types/                      # api.ts — TS types mirroring backend schemas
-    └── public/
+    │   ├── ui/                     # shadcn/ui generated components (button, card, sheet, …)
+    │   ├── layout/                 # AppSidebar, MobileHeader, ThemeToggle, BackendStatus, PageHeader
+    │   ├── dashboard/              # DashboardView, StatCard, RecentActivity
+    │   ├── documents/              # DocumentsView, UploadDropzone, DocumentTable, StatusBadge,
+    │   │                           # FileIcon, ChunkViewerSheet
+    │   ├── chat/                   # ChatView, chat-context, ConversationList, messages (User/Assistant/
+    │   │                           # Thinking), MarkdownAnswer, SourceList, RetrievedContext,
+    │   │                           # SimilarityBar, DocumentFilter, SuggestedQuestions, ChatInput
+    │   └── settings/               # SettingsView, SettingField
+    ├── hooks/                      # useApi (fetch + derived loading + polling), useDocuments, useHealth
+    ├── lib/                        # api.ts (typed client, ApiError, XHR upload progress), format.ts, utils.ts
+    └── types/                      # api.ts — TS types mirroring backend schemas
 ```
 
 ### Structural changes vs. the suggested layout (and why)
@@ -1097,7 +1118,7 @@ Message list sent to the API: `[system, ...last N history messages (user/assista
 | `OPENAI_API_KEY` missing | App still starts; upload/search work; questions with no relevant chunks still get the not-found answer; otherwise `503 LLM_NOT_CONFIGURED`. Settings page shows status. |
 | `AuthenticationError` (401) | `502 LLM_ERROR` "LLM authentication failed — check OPENAI_API_KEY." |
 | `PermissionDeniedError` (403) / `NotFoundError` (404) | `502 LLM_ERROR` "no access to the model" / "model was not found. Check OPENAI_MODEL." |
-| `RateLimitError` (429) | after SDK retries, `429 LLM_RATE_LIMITED`; if the error code is `insufficient_quota`: "no remaining quota. Check billing." |
+| `RateLimitError` (429) | after SDK retries, `429 LLM_RATE_LIMITED` — **unless** the account is out of credit: then `429 LLM_QUOTA_EXCEEDED` "The OpenAI account has no remaining credits." (waiting won't help). Observed for real (Dec 2026): `code="credit_balance_exhausted"`, `type="insufficient_quota"` — older responses used `code="insufficient_quota"`, so both fields are checked. A test reproduces the exact real error shape. |
 | `APITimeoutError` | `504 LLM_TIMEOUT` (checked before `APIConnectionError`, its parent class) |
 | `APIConnectionError` | `502 LLM_ERROR` "Could not reach the LLM provider." |
 | `BadRequestError` (400, e.g. context too long) | Shouldn't happen thanks to the Phase 9 budget; `502 LLM_ERROR` with the provider's message. |
@@ -1275,6 +1296,7 @@ Exceptions → HTTP error response:
 | `InvalidSettingsError` | `INVALID_SETTINGS` | 422 |
 | `LLMNotConfiguredError` | `LLM_NOT_CONFIGURED` | 503 |
 | `LLMRateLimitError` | `LLM_RATE_LIMITED` | 429 |
+| `LLMQuotaExceededError` | `LLM_QUOTA_EXCEEDED` | 429 |
 | `LLMTimeoutError` | `LLM_TIMEOUT` | 504 |
 | `LLMProviderError` | `LLM_ERROR` | 502 |
 | any unexpected `Exception` | `INTERNAL_ERROR` | 500 (generic message; details only in logs) |
@@ -1403,7 +1425,7 @@ Base URL: `http://localhost:8000/api`. All responses are JSON. Errors use the en
 | `DELETE /documents/{document_id}` | Delete vectors, file and record | — | `204` |
 | `GET /documents/{document_id}/chunks` | Inspect chunks exactly as stored in ChromaDB, in `chunk_index` order | `?limit=50&offset=0&include_embedding=false` | `{ document_id, total, offset, limit, chunks: [{ id, chunk_index, page_number, section_title, char_count, text, embedding_dimensions, embedding_preview }] }` — the last two (vector size + first 8 values) only with `include_embedding=true` |
 | `POST /documents/{document_id}/reprocess` | Re-extract/re-chunk/re-embed with current settings (also "Retry" for failed docs) | — | `202` `DocumentResponse` (`status: "processing"`); `409 DOCUMENT_BUSY` if already processing |
-| `GET /documents/stats` | Dashboard numbers | — | `{ total_documents, total_chunks, processing, failed, recent_activity[] }` |
+| `GET /documents/stats` | Dashboard numbers (SQLite only, fast; declared before `/{document_id}`) | — | `{ total_documents, ready_documents, processing_documents, failed_documents, total_chunks, total_conversations, recent_activity: [{ kind, title, detail, timestamp, document_id, conversation_id }] }` — activity merges documents and conversations, newest first, max 8 |
 
 `DocumentResponse`:
 ```json
@@ -1586,9 +1608,9 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 
 ## 12. Frontend Design
 
-**Visual style:** clean SaaS look — neutral (zinc/slate) palette with one accent colour, Inter/Geist typography, 8 px spacing scale, rounded-xl cards with subtle borders and soft shadows, light & dark themes via `next-themes` (toggle in the header, respects system preference). Fully responsive: sidebar collapses into a sheet menu on mobile.
+**Visual style:** clean SaaS look — neutral palette with one indigo accent (primary actions, active nav, citation chips) plus `success`/`warning` tokens for statuses, Geist typography, rounded cards with subtle borders, light & dark themes via `next-themes` (Light / Dark / System menu; follows the OS by default). Fully responsive: below `md` the sidebar becomes a sheet menu and the document table becomes cards; below `lg` the conversation list moves into a sheet.
 
-**Layout:** persistent left sidebar (Dashboard, Documents, AI Chat, Settings + backend health dot), top header with page title and theme toggle.
+**Layout:** persistent left sidebar (brand, theme toggle, Dashboard / Documents / AI Chat / Settings, and a backend status line that polls `/api/health` every 15 s and shows each component on hover).
 
 | Page | Contents | Data |
 |---|---|---|
@@ -1599,7 +1621,19 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 
 **Rule:** every visible button has a working implementation; no placeholder links.
 
-**Data fetching:** small custom hooks over a typed `fetch` client (`lib/api.ts`) — no extra state library needed at this scale. Loading skeletons for lists/cards, spinners for actions, toasts for success/error.
+**Data fetching:** everything is fetched in the browser from FastAPI through `lib/api.ts`, a typed client that turns the backend's error envelope into an `ApiError` (`code`, `message`, `details`). One generic hook, `useApi(fetcher, deps, { pollMs, enabled })`, provides `data / error / loading / reload / setData`; `loading` is *derived* (true while the current inputs differ from those of the last completed request) rather than set inside an effect, which React's compiler lint rules flag. Polling is adaptive: documents every 2 s only while something is processing; the dashboard every 2 s while processing, else 15 s. No extra state library is needed at this scale. Loading skeletons for lists/cards, spinners for actions, toasts for success/error.
+
+**Implementation notes**
+- **Next.js config:** the scaffold's `cacheComponents` / `partialPrefetching` are turned off — all data is fetched client-side, so server data caching brings nothing and would require extra `Suspense` boundaries around route params.
+- **Uploads:** each file is its own request (parallel, independent errors). `fetch` can't report upload progress, so `uploadDocument()` uses `XMLHttpRequest` for per-file progress bars. Client-side checks (extension, 25 MB) are only for instant feedback; the backend validates everything again.
+- **Chat routing:** `app/chat/layout.tsx` holds the conversation list, so switching conversations doesn't reload it. After the first answer the app navigates to `/chat/{id}`; the new page is seeded with the conversation via a small context hand-over (`rememberConversation`), so it renders without a refetch flicker. `ChatView` is keyed by conversation ID, so no state leaks between conversations.
+- **Citations:** `[Source N]` in an answer is rewritten to a markdown link `[N](#cite-N)` — only for numbers that exist — and a custom renderer shows it as a chip that scrolls to and highlights source card N. `react-markdown` never renders raw HTML, so model output can't inject markup.
+- **Errors:** a failed answer appears inline under the question with **Retry** (no duplicate toast); errors where nothing was saved (e.g. no documents) are shown as a toast and the question text is put back in the input.
+- **Settings form:** only unsaved *edits* are kept in state; the form is "server values + edits", so after Save/Reset the form is always in sync. Client-side validation mirrors the backend (overlap < chunk size, ranges); Save is disabled while invalid.
+- **Settings changed → re-index hint:** a ready document whose `chunk_size`/`chunk_overlap` differ from the current settings shows "Settings changed — re-process".
+- **Dependencies:** exact-pinned, chosen as the newest release at least two weeks old. shadcn's init adds two packages, `cn` and `shadcn` (for its CSS); both were checked: published by the shadcn maintainer from the official `shadcn-ui` repositories, and `cn` has no dependencies.
+
+**Verified in a real browser** (headless Chrome via `playwright-core`, production build): empty dashboard; uploading 3 real files + 1 fake PDF (rejected inline with the backend's message) until all are Ready; chunk viewer; dashboard counts and activity; settings — Save disabled while overlap ≥ chunk size, saved `top_k=8`, reset back to 5; chat — suggested questions, off-topic question → not-found answer with the retrieved-context panel showing why every candidate was dropped and the URL switching to `/chat/{id}`; on-topic question with an OpenAI account without credits → inline `LLM_QUOTA_EXCEEDED` error + Retry, retry keeps a single copy of the question; dark mode; 390 px mobile (no horizontal overflow, sheet menu, card layout). The only HTTP errors were the expected 415 (fake PDF) and 429 (no credits); no JavaScript errors.
 
 ---
 
@@ -1621,7 +1655,7 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `evaluation_service` | Precision@K / Recall@K / MRR on the worked examples | Exact values |
 | API | Upload → poll → ready → chat → delete happy path; error envelopes | `TestClient`, fake embedder + fake LLM for speed |
 
-Commands: `pytest` (fast suite — `slow` and `llm` tests are excluded by default in `pyproject.toml`), `pytest -m slow` (real embedding model, ~40 s), `pytest -m llm` (one real OpenAI call; skipped without a key). Frontend: `npm run lint` and `npm run build` (type check) as the quality gate.
+Commands: `pytest` (fast suite — `slow` and `llm` tests are excluded by default in `pyproject.toml`), `pytest -m slow` (real embedding model, ~40 s), `pytest -m llm` (one real OpenAI call; skipped without a key). Frontend: `npm run lint` (ESLint incl. React Compiler rules) and `npm run build` (type check + production build) as the quality gate; browser walkthrough as described in §12.
 
 ---
 
@@ -1659,6 +1693,6 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | ✅ Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
 | **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | ✅ Not-found path; error mapping; prompt verified with real retrieval. ⏳ Real-API grounded answer pending `OPENAI_API_KEY` |
 | **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | ✅ Multi-turn conversation via API with sources persisted; isolation test passes (real-API answers pending `OPENAI_API_KEY`) |
-| **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | Full flow works in the browser in light & dark mode; `npm run build` passes |
+| **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | ✅ Full flow works in the browser in light & dark mode and at mobile width; lint + `npm run build` pass |
 | **L** Testing & evaluation | Remaining unit/API tests, `evaluation_service.py`, sample eval set, `/api/evaluation/run` | Test suite green; metrics report produced and documented |
 | **M** Final docs & deployment prep | README polish (screenshots, final pass over this guide), run scripts, optional Docker Compose | Fresh clone → running app by following README |

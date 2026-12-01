@@ -343,6 +343,40 @@ def list_document_chunks(
     )
 
 
+def dashboard_stats(connection: sqlite3.Connection, activity_limit: int = 8) -> dict:
+    """Counts and a merged, newest-first activity feed for the dashboard (SQLite only — fast)."""
+    from app.db.repositories import ConversationRepository  # local import: avoids a cycle in type hints
+
+    documents = DocumentRepository(connection).list_all()
+    conversations = ConversationRepository(connection).list_all()
+    by_status = {status: sum(1 for d in documents if d.status == status) for status in ("ready", "processing", "failed")}
+
+    activity = []
+    for d in documents:
+        if d.status == "ready":
+            detail = f"{d.chunk_count} chunk{'' if d.chunk_count == 1 else 's'} indexed"
+        elif d.status == "failed":
+            detail = d.error_message
+        else:
+            detail = "Processing…"
+        activity.append({"kind": f"document_{d.status}", "title": d.filename, "detail": detail,
+                         "timestamp": d.updated_at, "document_id": d.id})
+    for c in conversations:
+        activity.append({"kind": "conversation", "title": c.title, "detail": f"{c.message_count} message{'' if c.message_count == 1 else 's'}",
+                         "timestamp": c.updated_at, "conversation_id": c.id})
+    activity.sort(key=lambda item: item["timestamp"], reverse=True)
+
+    return {
+        "total_documents": len(documents),
+        "ready_documents": by_status["ready"],
+        "processing_documents": by_status["processing"],
+        "failed_documents": by_status["failed"],
+        "total_chunks": sum(d.chunk_count for d in documents if d.status == "ready"),
+        "total_conversations": len(conversations),
+        "recent_activity": activity[:activity_limit],
+    }
+
+
 # --- Re-processing --------------------------------------------------------------------
 
 def start_reprocessing(connection: sqlite3.Connection, document_id: str) -> DocumentRecord:

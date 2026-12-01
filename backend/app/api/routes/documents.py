@@ -12,7 +12,7 @@ thread pool so they don't block the event loop.
 from fastapi import APIRouter, BackgroundTasks, Query, UploadFile, status
 
 from app.api.dependencies import DbDep, SettingsDep
-from app.models.schemas import ChunkListResponse, ChunkResponse, DocumentResponse, ErrorResponse
+from app.models.schemas import ChunkListResponse, ChunkResponse, DashboardStats, DocumentResponse, ErrorResponse
 from app.services import document_service
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -45,6 +45,12 @@ def upload_document(
 @router.get("", response_model=list[DocumentResponse])
 def list_documents(db: DbDep) -> list[DocumentResponse]:
     return [DocumentResponse.model_validate(r) for r in document_service.list_documents(db)]
+
+
+@router.get("/stats", response_model=DashboardStats)
+def get_stats(db: DbDep) -> DashboardStats:
+    """Dashboard numbers and recent activity. Declared before /{document_id} so "stats" isn't read as an ID."""
+    return DashboardStats(**document_service.dashboard_stats(db))
 
 
 @router.get(

@@ -11,7 +11,13 @@ import openai
 import pytest
 
 from app.core.config import Settings
-from app.core.exceptions import LLMNotConfiguredError, LLMProviderError, LLMRateLimitError, LLMTimeoutError
+from app.core.exceptions import (
+    LLMNotConfiguredError,
+    LLMProviderError,
+    LLMQuotaExceededError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+)
 from app.services.llm_service import OpenAIProvider, get_llm_provider
 
 URL = "https://api.openai.com/v1/chat/completions"
@@ -71,7 +77,10 @@ def test_missing_key():
         (status_error(openai.PermissionDeniedError, 403), LLMProviderError, "no access"),
         (status_error(openai.NotFoundError, 404), LLMProviderError, "was not found"),
         (status_error(openai.RateLimitError, 429), LLMRateLimitError, "rate limit"),
-        (status_error(openai.RateLimitError, 429, {"code": "insufficient_quota"}), LLMRateLimitError, "quota"),
+        (status_error(openai.RateLimitError, 429, {"code": "insufficient_quota"}), LLMQuotaExceededError, "credits"),
+        # The exact shape OpenAI returned for an account without credits (Dec 2026):
+        (status_error(openai.RateLimitError, 429, {"code": "credit_balance_exhausted", "type": "insufficient_quota"}),
+         LLMQuotaExceededError, "credits"),
         (status_error(openai.BadRequestError, 400), LLMProviderError, "rejected the request"),
         (status_error(openai.InternalServerError, 500), LLMProviderError, "returned an error"),
         (openai.APITimeoutError(request=REQUEST), LLMTimeoutError, "too long"),

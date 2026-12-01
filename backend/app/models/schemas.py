@@ -277,3 +277,24 @@ class ConversationDetail(BaseModel):
 
 class SuggestionsResponse(BaseModel):
     suggestions: list[str]
+
+
+# --- Dashboard ------------------------------------------------------------------------------
+
+class ActivityItem(BaseModel):
+    kind: Literal["document_ready", "document_failed", "document_processing", "conversation"]
+    title: str
+    detail: str | None = None
+    timestamp: str
+    document_id: str | None = None
+    conversation_id: str | None = None
+
+
+class DashboardStats(BaseModel):
+    total_documents: int
+    ready_documents: int
+    processing_documents: int
+    failed_documents: int
+    total_chunks: int = Field(description="Chunks of ready documents (= records in the vector store)")
+    total_conversations: int
+    recent_activity: list[ActivityItem]

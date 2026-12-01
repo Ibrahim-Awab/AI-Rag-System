@@ -10,7 +10,8 @@ errors here, so the API returns clear messages:
 
     missing key            -> 503 LLM_NOT_CONFIGURED
     bad key / no access    -> 502 LLM_ERROR      "authentication failed"
-    rate limit / quota     -> 429 LLM_RATE_LIMITED
+    rate limit             -> 429 LLM_RATE_LIMITED
+    no credits / quota     -> 429 LLM_QUOTA_EXCEEDED
     timeout                -> 504 LLM_TIMEOUT
     network / 5xx / other  -> 502 LLM_ERROR
 """
@@ -25,11 +26,14 @@ from app.core.config import Settings
 from app.core.exceptions import (
     LLMNotConfiguredError,
     LLMProviderError,
+    LLMQuotaExceededError,
     LLMRateLimitError,
     LLMTimeoutError,
 )
 
 logger = logging.getLogger(__name__)
+
+_QUOTA_MARKERS = {"insufficient_quota", "credit_balance_exhausted"}
 
 
 class ChatMessage(TypedDict):
@@ -105,9 +109,13 @@ class OpenAIProvider(LLMProvider):
         except openai.NotFoundError as exc:
             raise self._error(exc, LLMProviderError(f"The model '{self.model}' was not found. Check OPENAI_MODEL."))
         except openai.RateLimitError as exc:
-            # 429 means either "too many requests" or "out of credit".
-            if getattr(exc, "code", None) == "insufficient_quota":
-                raise self._error(exc, LLMRateLimitError("The OpenAI account has no remaining quota. Check billing."))
+            # 429 means either "too many requests" (wait and retry) or "out of
+            # credit" (waiting won't help). Observed for real in Dec 2026:
+            # code="credit_balance_exhausted", type="insufficient_quota";
+            # older responses used code="insufficient_quota". Check both fields.
+            markers = {getattr(exc, "code", None), getattr(exc, "type", None)}
+            if markers & _QUOTA_MARKERS:
+                raise self._error(exc, LLMQuotaExceededError())
             raise self._error(exc, LLMRateLimitError())
         except openai.APITimeoutError as exc:  # must come before APIConnectionError (its parent class)
             raise self._error(exc, LLMTimeoutError())

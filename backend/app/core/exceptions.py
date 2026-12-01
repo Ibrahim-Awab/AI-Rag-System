@@ -131,6 +131,14 @@ class LLMRateLimitError(AppError):
     default_message = "The LLM rate limit was reached. Please try again shortly."
 
 
+class LLMQuotaExceededError(AppError):
+    """Out of credit / billing problem: unlike a rate limit, waiting won't help."""
+
+    code = "LLM_QUOTA_EXCEEDED"
+    status_code = 429
+    default_message = "The OpenAI account has no remaining credits. Add credits in the OpenAI billing settings."
+
+
 class LLMTimeoutError(AppError):
     code = "LLM_TIMEOUT"
     status_code = 504
