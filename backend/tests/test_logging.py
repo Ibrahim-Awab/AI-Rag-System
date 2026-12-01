@@ -29,5 +29,17 @@ def test_request_id_from_context_is_included():
         request_id_var.reset(token)
 
 
+def test_no_reserved_logrecord_names_used_in_extra():
+    """`extra={"filename": ...}` raises KeyError at log time — keep the codebase free of it."""
+    import re
+    from pathlib import Path
+
+    reserved = set(logging.LogRecord("", 0, "", 0, "", None, None).__dict__) | {"message", "asctime"}
+    for path in Path("app").rglob("*.py"):
+        for match in re.finditer(r"extra=\{([^}]*)\}", path.read_text()):
+            keys = set(re.findall(r'"(\w+)":', match.group(1)))
+            assert not keys & reserved, f"{path}: reserved key(s) {keys & reserved} in logging extra"
+
+
 def test_non_json_values_do_not_crash_logging(tmp_path):
     assert format_record(path=tmp_path)["path"] == str(tmp_path)

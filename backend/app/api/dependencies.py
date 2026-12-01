@@ -14,6 +14,7 @@ from fastapi import Depends, Request
 
 from app.core.config import Settings
 from app.db.database import get_connection
+from app.services.llm_service import LLMProvider, get_llm_provider
 
 
 def get_app_settings(request: Request) -> Settings:
@@ -40,3 +41,14 @@ def get_db(settings: SettingsDep) -> Iterator[sqlite3.Connection]:
 
 
 DbDep = Annotated[sqlite3.Connection, Depends(get_db)]
+
+
+def get_llm(settings: SettingsDep) -> LLMProvider:
+    """
+    The LLM provider for this request. Tests replace it with a fake via
+    `app.dependency_overrides[get_llm] = ...` — no network, no API key.
+    """
+    return get_llm_provider(settings)
+
+
+LLMDep = Annotated[LLMProvider, Depends(get_llm)]

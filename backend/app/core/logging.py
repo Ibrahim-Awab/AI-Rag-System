@@ -16,6 +16,10 @@ Usage from any module — the message is a short event name, the details go in
     logger = logging.getLogger(__name__)
     logger.info("document_processed", extra={"document_id": doc_id, "chunks": 38})
 
+`extra` keys must not clash with LogRecord's own attributes (filename, name,
+module, msg, args, lineno, ...): Python raises KeyError for those — so a log
+call inside an `except` block would itself crash. Use e.g. "document_filename".
+
 The current request ID is attached to every record automatically, so all log
 lines produced while handling one HTTP request can be correlated.
 """

@@ -79,6 +79,24 @@ class ConversationNotFoundError(NotFoundError):
     default_message = "Conversation not found."
 
 
+class MessageNotFoundError(NotFoundError):
+    default_message = "Message not found."
+
+
+# --- Chat (Phase 12) ------------------------------------------------------------
+
+class NoDocumentsError(AppError):
+    code = "NO_DOCUMENTS"
+    status_code = 400
+    default_message = "Upload and process at least one document before asking questions."
+
+
+class NotRetryableError(AppError):
+    code = "NOT_RETRYABLE"
+    status_code = 409
+    default_message = "Only the last, unanswered question of a conversation can be retried."
+
+
 # --- Processing pipeline (Phases 2–8) -----------------------------------------
 
 class ExtractionError(AppError):

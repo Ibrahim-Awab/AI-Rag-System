@@ -121,16 +121,21 @@ class DocumentRepository:
         page_count: int | None,
         chunk_size: int,
         chunk_overlap: int,
+        suggested_questions: list[str] | None = None,
     ) -> None:
         with self.conn:
             self.conn.execute(
                 """
                 UPDATE documents
                 SET status = 'ready', error_message = NULL, chunk_count = ?, page_count = ?,
-                    chunk_size = ?, chunk_overlap = ?, updated_at = ?
+                    chunk_size = ?, chunk_overlap = ?, suggested_questions = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (chunk_count, page_count, chunk_size, chunk_overlap, utc_now(), document_id),
+                (
+                    chunk_count, page_count, chunk_size, chunk_overlap,
+                    json.dumps(suggested_questions) if suggested_questions else None,
+                    utc_now(), document_id,
+                ),
             )
 
     def mark_failed(self, document_id: str, error_message: str) -> None:
@@ -187,3 +192,132 @@ class SettingsRepository:
     def clear(self) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM settings")
+
+
+# --- Conversations & messages (Phase 12) ------------------------------------------------
+
+@dataclass
+class ConversationRecord:
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+    message_count: int = 0
+
+
+@dataclass
+class MessageRecord:
+    """One row of `messages`. JSON columns are decoded into Python objects."""
+
+    id: str
+    conversation_id: str
+    role: str                       # "user" | "assistant"
+    content: str
+    created_at: str
+    sources: list | None = None
+    retrieval: dict | None = None
+    document_filter: list | None = None
+    error: str | None = None        # on a USER message: answering it failed
+    usage: dict | None = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "MessageRecord":
+        data = dict(row)
+        for key in ("sources", "retrieval", "document_filter", "usage"):
+            data[key] = json.loads(data[key]) if data.get(key) else None
+        return cls(**data)
+
+
+class ConversationRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.conn = connection
+
+    def create(self, conversation_id: str, title: str) -> ConversationRecord:
+        now = utc_now()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (conversation_id, title, now, now),
+            )
+        return ConversationRecord(id=conversation_id, title=title, created_at=now, updated_at=now)
+
+    def get(self, conversation_id: str) -> ConversationRecord | None:
+        row = self.conn.execute(
+            """
+            SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+            FROM conversations c WHERE c.id = ?
+            """,
+            (conversation_id,),
+        ).fetchone()
+        return ConversationRecord(**dict(row)) if row else None
+
+    def list_all(self) -> list[ConversationRecord]:
+        """Most recently active first."""
+        rows = self.conn.execute(
+            """
+            SELECT c.*, COUNT(m.id) AS message_count
+            FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
+            GROUP BY c.id
+            ORDER BY c.updated_at DESC, c.rowid DESC
+            """
+        ).fetchall()
+        return [ConversationRecord(**dict(row)) for row in rows]
+
+    def touch(self, conversation_id: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?", (utc_now(), conversation_id)
+            )
+
+    def delete(self, conversation_id: str) -> bool:
+        """Deletes the conversation; ON DELETE CASCADE removes its messages."""
+        with self.conn:
+            cursor = self.conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        return cursor.rowcount > 0
+
+
+class MessageRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.conn = connection
+
+    def add(
+        self,
+        *,
+        message_id: str,
+        conversation_id: str,
+        role: str,
+        content: str,
+        sources: list | None = None,
+        retrieval: dict | None = None,
+        document_filter: list | None = None,
+        usage: dict | None = None,
+    ) -> MessageRecord:
+        now = utc_now()
+        encode = lambda value: json.dumps(value) if value is not None else None  # noqa: E731
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO messages
+                    (id, conversation_id, role, content, sources, retrieval, document_filter, usage, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (message_id, conversation_id, role, content, encode(sources), encode(retrieval),
+                 encode(document_filter), encode(usage), now),
+            )
+        return self.get(message_id)
+
+    def get(self, message_id: str) -> MessageRecord | None:
+        row = self.conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+        return MessageRecord.from_row(row) if row else None
+
+    def list_for_conversation(self, conversation_id: str) -> list[MessageRecord]:
+        """Oldest first. `WHERE conversation_id = ?` is what keeps conversations isolated."""
+        rows = self.conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid",
+            (conversation_id,),
+        ).fetchall()
+        return [MessageRecord.from_row(row) for row in rows]
+
+    def set_error(self, message_id: str, error: str | None) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE messages SET error = ? WHERE id = ?", (error, message_id))

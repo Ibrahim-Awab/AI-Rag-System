@@ -1,6 +1,6 @@
 # Intelligent Document Q&A — RAG Application
 
-> **Status:** Phase I (LLM integration) complete — context building, prompt and OpenAI provider implemented and tested (a real-API answer needs `OPENAI_API_KEY`). Next: Phase J (Chat & source citations).
+> **Status:** Phase J (Chat & source citations) complete — the backend is feature-complete (a real-API answer needs `OPENAI_API_KEY`). Next: Phase K (Next.js frontend).
 > This file is the primary technical documentation and the implementation guide. It is updated at the end of every development phase.
 
 ## Quick Start (backend)
@@ -215,7 +215,8 @@ rag/
 │   │   │   ├── context_service.py      # Phase 9: build labelled, deduplicated, token-budgeted context
 │   │   │   ├── llm_service.py          # Phase 10: LLMProvider interface + OpenAIProvider
 │   │   │   ├── generation_service.py   # Phase 10: system prompt, messages, not-found path, citations
-│   │   │   ├── chat_service.py         # Phases 7–12 orchestration for one question
+│   │   │   ├── chat_service.py         # Phases 11–12: conversations, history, answer + persist, retry
+│   │   │   ├── suggestion_service.py   # Example questions per document (LLM or headings)
 │   │   │   └── evaluation_service.py   # Phase 14: Precision@K, Recall@K, MRR
 │   │   ├── models/
 │   │   │   └── schemas.py          # Pydantic request/response models
@@ -1129,32 +1130,43 @@ Pydantic response schema; Next.js components `SourceCitations`, `RetrievedContex
 ```json
 {
   "conversation_id": "c7a1e0d4-...",
+  "conversation_title": "How many vacation days can I carry over?",
+  "user_message": { "id": "...", "role": "user", "content": "How many vacation days can I carry over?",
+                    "document_filter": null, "error": null, "sources": [], "...": "..." },
   "message": {
-    "id": "m_0b5e...",
+    "id": "0b5e...",
     "role": "assistant",
     "content": "You can carry over a maximum of **5 unused vacation days** ... [Source 1] ...",
     "created_at": "2026-12-01T10:20:11Z",
     "sources": [
-      { "source_number": 1, "chunk_id": "3f1c..._chunk_12", "document_id": "3f1c...",
-        "filename": "employee_handbook.pdf", "page_number": 4, "similarity": 0.7814,
-        "excerpt": "Annual Leave\n\nEmployees are entitled to 25 days ..." },
-      { "source_number": 2, "chunk_id": "3f1c..._chunk_13", "...": "..." }
+      { "source_number": 1, "cited": true, "label": "employee_handbook.pdf — page 4",
+        "chunk_id": "3f1c..._chunk_12", "document_id": "3f1c...", "filename": "employee_handbook.pdf",
+        "page_number": 4, "section_title": null, "similarity": 0.5422,
+        "excerpt": "Annual Leave\n\nEmployees are entitled to 25 days ...", "document_deleted": false },
+      { "source_number": 2, "cited": false, "...": "..." }
     ],
     "retrieval": {
       "retrieval_query": "How many vacation days can I carry over?",
-      "top_k": 5, "similarity_threshold": 0.30,
-      "candidates_found": 5, "candidates_above_threshold": 3, "context_tokens": 412
+      "top_k": 5, "similarity_threshold": 0.3,
+      "candidates_found": 5, "candidates_above_threshold": 2, "context_tokens": 122,
+      "dropped_duplicates": 0, "llm_called": true,
+      "candidates": [ { "chunk_id": "...", "filename": "...", "page_number": 4, "similarity": 0.5422,
+                        "above_threshold": true, "text": "..." }, "... incl. the ones below the threshold" ]
     },
-    "usage": { "model": "gpt-4o-mini", "prompt_tokens": 690, "completion_tokens": 58 }
+    "usage": { "model": "gpt-4o-mini-2024-07-18", "prompt_tokens": 690, "completion_tokens": 58, "latency_ms": 1340.2 }
   }
 }
 ```
 
 **How it works internally**
-`chat_service` assembles the response from the pieces above and persists the assistant message with its `sources` and `retrieval` JSON in SQLite, so reopening a conversation later shows the same evidence. In the UI, `[Source N]` markers in the text are rendered as clickable chips that scroll to and highlight the matching source card; each card shows filename, page, similarity bar and the excerpt, expandable to the full chunk.
+`chat_service` assembles the response from the pieces above and persists the assistant message with its `sources`, `retrieval` and `usage` JSON in SQLite, so reopening a conversation later shows the same evidence.
+
+- **`sources`** = every chunk that was *given to the LLM*, numbered as in the prompt. `cited` marks the ones the answer actually references (`extract_citations()`), so the UI can emphasise those and still show the rest.
+- **`retrieval.candidates`** = *everything* retrieval returned, including chunks below the threshold — that powers the "Expandable retrieved context" panel and explains not-found answers ("the best match only scored 0.08").
+- **`document_deleted`** is computed when a conversation is *read*: citations of a document deleted later still show their stored excerpt, flagged, instead of a broken link. In the UI, `[Source N]` markers in the text are rendered as clickable chips that scroll to and highlight the matching source card; each card shows filename, page, similarity bar and the excerpt, expandable to the full chunk.
 
 **Backend module/function**
-`services/chat_service.py::answer_question()` → `models/schemas.py::ChatResponse`, `SourceCitation`, `RetrievalInfo`.
+`services/chat_service.py::answer_question()` → `_serialize_answer()` → `models/schemas.py::ChatResponse`, `MessageResponse`, `SourceCitation`, `RetrievalInfo`, `RetrievalCandidate`, `UsageInfo`; `api/routes/chat.py::to_message_response()` adds `document_deleted`.
 
 **Failure handling**
 If the model cites a source number that doesn't exist, the frontend renders it as plain text (no broken link). If there are no sources (not-found path), the citation area shows "No relevant passages found" plus the top candidates and their (low) scores for transparency.
@@ -1191,11 +1203,15 @@ SQLite (`conversations`, `messages`), Pydantic.
 Answer within the conversation; `GET /api/chat/history` lists conversations; `GET /api/chat/{id}` returns all messages with sources.
 
 **How it works internally**
-1. No `conversation_id` → create a conversation; its title is the first question truncated to 60 chars.
-2. Load the last `CHAT_HISTORY_TURNS` (default 3 turns = 6 messages) *for this conversation ID only*.
-3. Build the retrieval query (Phase 7): current question + previous user question (simple, transparent query expansion). A future improvement is LLM-based *query condensation* ("rewrite this follow-up as a standalone question").
-4. Send history (text only) + new context + question to the LLM (Phase 10).
-5. Persist the user message and the assistant message (with sources).
+1. **Fail fast**: no `ready` documents at all, or none among the selected ones → `400 NO_DOCUMENTS` *before* anything is created. Unknown `conversation_id` → `404`.
+2. No `conversation_id` → create a conversation; its title is the first question, shortened to ≤ 60 characters at a word boundary with "…".
+3. Load history with `build_history()`: the last `chat_history_turns` (runtime setting, default 3) **complete question/answer pairs** of *this conversation only*, as plain text. Questions whose answer failed are skipped. If the pairs exceed 1,500 tokens (`HISTORY_TOKEN_BUDGET`, separate from the document-context budget), the oldest pairs are dropped.
+4. Build the retrieval query with `build_retrieval_query()`: previous user question + current question (simple, transparent query expansion). Trade-off: after a topic switch the previous question adds some noise. A future improvement is LLM-based *query condensation* ("rewrite this follow-up as a standalone question").
+5. **Save the user message first** — so it survives any failure that follows.
+6. Retrieve (Phase 8) and generate (Phases 9–10), sending history (text only) + fresh context + question.
+7. Save the assistant message with sources, retrieval details and usage; bump the conversation's `updated_at`.
+
+**When answering fails** (LLM not configured / rate-limited / timeout, vector store or embedding error): the user message keeps an `error`, the API returns the usual error envelope with `details: {conversation_id, message_id}` (a brand-new conversation's ID would otherwise be unknown to the client), and the UI can show the question with a **Retry** button → `POST /api/chat/{conversation_id}/messages/{message_id}/retry`. Retry is only allowed for the *last* message of the conversation, and only if it failed (`409 NOT_RETRYABLE` otherwise) — so an answer never lands out of order, and the question is never duplicated.
 
 **Preventing leakage between sessions**
 - History is fetched with `WHERE conversation_id = ?` — there is no global or in-memory shared history.
@@ -1206,16 +1222,20 @@ Answer within the conversation; `GET /api/chat/history` lists conversations; `GE
 - (Multi-user isolation requires authentication — future work, D10.)
 
 **Backend module/function**
-- `services/chat_service.py::answer_question()`, `get_history()`, `build_retrieval_query()`
-- `db/repositories.py::ConversationRepository`, `MessageRepository`
-- `api/routes/chat.py::list_conversations()`, `get_conversation()`, `delete_conversation()`
+- `services/chat_service.py::answer_question()`, `retry_message()`, `build_history()`, `build_retrieval_query()`, `make_title()`, `list_conversations()`, `get_conversation()`, `delete_conversation()`, `get_suggestions()`
+- `services/suggestion_service.py::suggest_questions()` (called at the end of document processing)
+- `db/repositories.py::ConversationRepository`, `MessageRepository` (`MessageRecord` decodes the JSON columns)
+- `api/routes/chat.py::ask_question()`, `list_conversations()`, `get_suggestions()`, `get_conversation()`, `delete_conversation()`, `retry_message()`
+- `api/dependencies.py::get_llm()` — the provider as a FastAPI dependency, so tests swap in a fake LLM with `app.dependency_overrides`
 
 **Failure handling**
-Unknown `conversation_id` → `404`. History trimmed by token budget if long answers would overflow the context window.
+Unknown `conversation_id` → `404`. History trimmed to its token budget (oldest pairs first). Retrieval/LLM failures → question kept with `error`, retryable (see above).
+
+**Isolation is tested**: a test asks in conversation A (answer contains a marker string), then in conversation B, and asserts the marker never appears in any message sent to the LLM for B. Another asserts that a failed question is never sent as history.
 
 **Example**
 1. *"How many vacation days can I carry over?"* → "5 days [Source 1]."
-2. *"And how far in advance must I request leave?"* → retrieval query = both questions combined → "Two weeks, via the HR portal [Source 1]."
+2. *"And how far in advance must I request leave?"* → retrieval query = *"How many vacation days can I carry over? And how far in advance must I request leave?"* → messages sent: `[system, user: Q1, assistant: A1, user: context + Q2]` → "Two weeks, via the HR portal [Source 1]."
 
 ---
 
@@ -1245,7 +1265,9 @@ Exceptions → HTTP error response:
 | `FileTooLargeError` | `FILE_TOO_LARGE` | 413 |
 | `EmptyFileError` | `EMPTY_FILE` | 400 |
 | `DuplicateDocumentError` | `DUPLICATE_DOCUMENT` | 409 |
-| `DocumentNotFoundError` / `ConversationNotFoundError` | `NOT_FOUND` | 404 |
+| `DocumentNotFoundError` / `ConversationNotFoundError` / `MessageNotFoundError` | `NOT_FOUND` | 404 |
+| `NoDocumentsError` | `NO_DOCUMENTS` | 400 |
+| `NotRetryableError` | `NOT_RETRYABLE` | 409 |
 | `ExtractionError` | `EXTRACTION_FAILED` | 422 (stored on document during background processing) |
 | `EmbeddingError` | `EMBEDDING_FAILED` | 503 |
 | `VectorStoreError` | `VECTOR_STORE_ERROR` | 503 |
@@ -1394,13 +1416,14 @@ Base URL: `http://localhost:8000/api`. All responses are JSON. Errors use the en
 ### Chat
 | Method & path | Description | Request | Response |
 |---|---|---|---|
-| `POST /chat` | Ask a question | `{ "question": str, "conversation_id": str \| null, "document_ids": str[] \| null }` | `ChatResponse` (Phase 11) |
-| `GET /chat/history` | List conversations | — | `[{ id, title, message_count, created_at, updated_at }]` |
-| `GET /chat/{conversation_id}` | Full conversation | — | `{ id, title, messages: MessageResponse[] }` |
-| `DELETE /chat/{conversation_id}` | Clear/delete a conversation | — | `204` |
-| `GET /chat/suggestions` | Suggested questions | `?document_ids=` | `{ "suggestions": str[] }` |
+| `POST /chat` | Ask a question | `{ "question": str (1–2000, not blank), "conversation_id": str \| null, "document_ids": str[] \| null }` | `ChatResponse` (Phase 11). Errors: `400 NO_DOCUMENTS`, `404`, `422`, and LLM/vector-store errors whose `details` hold `{conversation_id, message_id}` for retry |
+| `GET /chat/history` | List conversations, most recently active first | — | `[{ id, title, message_count, created_at, updated_at }]` |
+| `GET /chat/{conversation_id}` | Full conversation | — | `{ id, title, created_at, updated_at, messages: MessageResponse[] }` (oldest first; a failed question has `error` set) |
+| `DELETE /chat/{conversation_id}` | Clear/delete a conversation (messages cascade) | — | `204` |
+| `POST /chat/{conversation_id}/messages/{message_id}/retry` | Answer the last question again after it failed | — | `ChatResponse`; `409 NOT_RETRYABLE` if it isn't the last, failed question |
+| `GET /chat/suggestions` | Suggested questions (≤ 4), one per document in turn | `?document_ids=a&document_ids=b` (omit for all) | `{ "suggestions": str[] }` |
 
-Suggested questions are generated once per document at the end of processing (one cheap LLM call over the first chunks, stored on the document); if the LLM is not configured, generic suggestions are derived from section titles/filenames.
+Suggested questions are generated once per document at the end of processing (`suggestion_service`) and stored on the document, so the endpoint never calls the LLM. With a key and `LLM_SUGGEST_QUESTIONS=true`: one small call asking for 3 questions answered by the document's first ~2,500 characters. Otherwise, or if that call fails: questions from headings — section titles for DOCX/PPTX/XLSX, heading-like lines for PDF/TXT (titled sections aren't scanned line by line, because spreadsheet rows can look like headings) — e.g. *"What does hr_policy.txt say about Remote Work?"*. With more than three headings the first is skipped, as it's usually the document title (trade-off: a document without a title heading loses its first topic). No headings → *"What is file.txt about?"*. Suggestions never fail a document.
 
 ### Settings
 | Method & path | Description |
@@ -1464,7 +1487,8 @@ CREATE TABLE messages (
   sources          TEXT,                       -- JSON array of SourceCitation
   retrieval        TEXT,                       -- JSON RetrievalInfo
   document_filter  TEXT,                       -- JSON array of document_ids used
-  error            TEXT,                       -- set if generation failed
+  error            TEXT,                       -- on a user message: answering it failed (retryable)
+  usage            TEXT,                       -- JSON: model, tokens, latency (added in Phase J)
   created_at       TEXT NOT NULL
 );
 CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at);
@@ -1475,6 +1499,8 @@ CREATE TABLE settings (
 );
 ```
 `PRAGMA foreign_keys = ON` is set per connection. Timestamps are ISO-8601 UTC.
+
+**Schema changes**: `CREATE TABLE IF NOT EXISTS` never alters an existing table, so columns added later are listed in `database.py::_ADDED_COLUMNS` and added with `ALTER TABLE` at startup if missing (`database_column_added` is logged). Verified on the real development database when `messages.usage` was introduced. A larger project would use a migration tool such as Alembic.
 
 ### ChromaDB (`backend/chroma_db/`)
 - Collection `documents`, metadata `{"hnsw:space": "cosine", "embedding_model": "sentence-transformers/all-MiniLM-L6-v2", "dimensions": 384}`.
@@ -1530,6 +1556,7 @@ OPENAI_MODEL=gpt-4o-mini
 LLM_TEMPERATURE=0.2
 LLM_MAX_TOKENS=800
 LLM_TIMEOUT_SECONDS=30
+LLM_SUGGEST_QUESTIONS=true      # one small LLM call per processed document for example questions
 ```
 `frontend/.env.local.example`:
 ```dotenv
@@ -1589,7 +1616,8 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | `vector_store_service` + `retrieval_service` | Upsert/overwrite/delete roundtrip, ordering, batching, persistence after reopening, model-mismatch refusal, Chroma distance = 1 − NumPy cosine; (Phase H) threshold & document filter | Real ChromaDB: one folder per test session (opening a client costs seconds), a fresh collection per test |
 | `context_service` | Dedup, token budget, labels | Pure-function tests |
 | `context_service` / `generation_service` / `llm_service` | Labels, dedup, budget, truncation; message structure, not-found path skips the LLM, citation parsing; OpenAI request parameters and error mapping with the SDK's real exception classes | Fake `LLMProvider`, fake OpenAI client; `pytest -m llm` makes one real API call if a key is configured |
-| `chat_service` | History isolation between conversations, persistence of sources | Fake `LLMProvider` |
+| `chat_service` + chat API | Sources/citations/usage persisted; prompt contents; not-found path skips the LLM; document filter; follow-up query expansion + history; **conversation isolation**; history-turn setting; failure → retry without duplicates; retrieval failure retryable; deleted-document citations; suggestions | `FakeLLM` in `conftest.py`, injected with `app.dependency_overrides[get_llm]`; it records every message list it receives |
+| Logging guard | No `extra={...}` in the app uses a reserved `LogRecord` name (`filename`, `name`, …) — those raise `KeyError` at log time | Static scan in `test_logging.py` |
 | `evaluation_service` | Precision@K / Recall@K / MRR on the worked examples | Exact values |
 | API | Upload → poll → ready → chat → delete happy path; error envelopes | `TestClient`, fake embedder + fake LLM for speed |
 
@@ -1630,7 +1658,7 @@ Each phase ends with: explanation of what was built and how it works, key files/
 | **G** ChromaDB integration | `vector_store_service.py`, full `process_document()` pipeline, delete cleanup, chunk viewer endpoint, reprocess endpoint | ✅ Upload → `ready` with chunk count; data survives restart; delete removes vectors |
 | **H** Cosine similarity retrieval | `retrieval_service.py`, `/api/evaluation/search`, settings repository + `/api/settings` | ✅ Search returns ranked chunks; Chroma vs NumPy scores match; threshold works |
 | **I** LLM integration | `llm_service.py` (provider interface + OpenAI), `context_service.py`, prompt | ✅ Not-found path; error mapping; prompt verified with real retrieval. ⏳ Real-API grounded answer pending `OPENAI_API_KEY` |
-| **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | Multi-turn conversation via API with sources persisted; isolation test passes |
+| **J** Chat & citations | `chat_service.py`, conversation/message repositories, chat routes, suggestions | ✅ Multi-turn conversation via API with sources persisted; isolation test passes (real-API answers pending `OPENAI_API_KEY`) |
 | **K** Next.js frontend | All four pages, components, hooks, theming, responsive layout | Full flow works in the browser in light & dark mode; `npm run build` passes |
 | **L** Testing & evaluation | Remaining unit/API tests, `evaluation_service.py`, sample eval set, `/api/evaluation/run` | Test suite green; metrics report produced and documented |
 | **M** Final docs & deployment prep | README polish (screenshots, final pass over this guide), run scripts, optional Docker Compose | Fresh clone → running app by following README |

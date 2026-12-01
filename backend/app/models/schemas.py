@@ -175,3 +175,105 @@ class SearchResponse(BaseModel):
     embed_ms: float
     search_ms: float
     candidates: list[SearchCandidate]
+
+
+# --- Chat (Phases 11–12) ------------------------------------------------------------------
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    conversation_id: str | None = Field(default=None, description="Omit to start a new conversation")
+    document_ids: list[str] | None = Field(default=None, description="Only search these documents; omit for all")
+
+    @model_validator(mode="after")
+    def _question_not_blank(self) -> "ChatRequest":
+        self.question = self.question.strip()
+        if not self.question:
+            raise ValueError("question must not be blank")
+        return self
+
+
+class SourceCitation(BaseModel):
+    """One numbered source that was given to the LLM as context."""
+
+    source_number: int = Field(description="The N in [Source N]")
+    cited: bool = Field(description="True if the answer actually cites this source")
+    label: str = Field(examples=["employee_handbook.pdf — page 4"])
+    chunk_id: str
+    document_id: str
+    filename: str
+    page_number: int | None = None
+    section_title: str | None = None
+    similarity: float
+    excerpt: str = Field(description="The chunk text exactly as included in the context")
+    document_deleted: bool = Field(default=False, description="The source document has since been deleted")
+
+
+class RetrievalCandidate(BaseModel):
+    """Everything retrieval returned, including chunks below the threshold (for inspection)."""
+
+    chunk_id: str
+    document_id: str
+    filename: str
+    page_number: int | None = None
+    section_title: str | None = None
+    similarity: float
+    above_threshold: bool
+    text: str
+
+
+class RetrievalInfo(BaseModel):
+    retrieval_query: str = Field(description="What was actually embedded (question + previous question for follow-ups)")
+    top_k: int
+    similarity_threshold: float
+    candidates_found: int
+    candidates_above_threshold: int
+    context_tokens: int
+    dropped_duplicates: int
+    llm_called: bool = Field(description="False when nothing relevant was found (fixed not-found answer)")
+    candidates: list[RetrievalCandidate]
+
+
+class UsageInfo(BaseModel):
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: float
+
+
+class MessageResponse(BaseModel):
+    id: str
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: str
+    sources: list[SourceCitation] = Field(default_factory=list)
+    retrieval: RetrievalInfo | None = None
+    usage: UsageInfo | None = None
+    document_filter: list[str] | None = None
+    error: str | None = Field(default=None, description="On a user message: answering it failed; retry is possible")
+
+
+class ChatResponse(BaseModel):
+    conversation_id: str
+    conversation_title: str
+    user_message: MessageResponse
+    message: MessageResponse = Field(description="The assistant's answer")
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
+    message_count: int
+    created_at: str
+    updated_at: str
+
+
+class ConversationDetail(BaseModel):
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+    messages: list[MessageResponse]
+
+
+class SuggestionsResponse(BaseModel):
+    suggestions: list[str]

@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     llm_max_tokens: int = Field(default=800, ge=1)
     llm_timeout_seconds: float = Field(default=30, gt=0)
+    # After processing, ask the LLM for 3 example questions per document (one small call).
+    # Without an API key, or when false, suggestions are derived from headings instead.
+    llm_suggest_questions: bool = True
 
     @model_validator(mode="after")
     def _validate_and_resolve(self) -> "Settings":

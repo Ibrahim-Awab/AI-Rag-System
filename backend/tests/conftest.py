@@ -14,9 +14,12 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.dependencies import get_llm
 from app.core.config import Settings
+from app.core.exceptions import LLMNotConfiguredError
 from app.main import create_app
 from app.services import embedding_service
+from app.services.llm_service import LLMProvider, LLMResult
 
 
 class FakeEmbeddingModel:
@@ -59,6 +62,39 @@ def fake_embedding_model(request, monkeypatch):
     yield fake
 
 
+class FakeLLM(LLMProvider):
+    """
+    Stands in for OpenAI in API tests. Records every message list it receives
+    (to test what the prompt contained), and can be told to fail or to answer
+    with specific text.
+    """
+
+    name, model = "fake", "fake-model"
+
+    def __init__(self) -> None:
+        self.configured = True
+        self.answer = "The answer is in the documents [Source 1]."
+        self.error: Exception | None = None
+        self.calls: list[list[dict]] = []
+
+    def is_configured(self) -> bool:
+        return self.configured
+
+    def generate(self, messages):
+        self.calls.append(messages)
+        if not self.configured:
+            raise LLMNotConfiguredError()
+        if self.error:
+            raise self.error
+        return LLMResult(answer=self.answer, model=self.model, prompt_tokens=123, completion_tokens=45,
+                         finish_reason="stop", latency_ms=12.5)
+
+
+@pytest.fixture
+def fake_llm() -> FakeLLM:
+    return FakeLLM()
+
+
 @pytest.fixture(scope="session")
 def shared_chroma_dir(tmp_path_factory) -> Path:
     """
@@ -85,8 +121,10 @@ def settings(tmp_path: Path, shared_chroma_dir: Path) -> Settings:
 
 
 @pytest.fixture
-def app(settings: Settings):
-    return create_app(settings)
+def app(settings: Settings, fake_llm: FakeLLM):
+    application = create_app(settings)
+    application.dependency_overrides[get_llm] = lambda: fake_llm  # chat endpoints use the fake
+    return application
 
 
 @pytest.fixture

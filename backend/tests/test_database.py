@@ -49,3 +49,19 @@ def test_status_check_constraint(db_path):
 
 def test_check_db_false_when_missing(tmp_path):
     assert check_db(tmp_path / "missing.db") is False
+
+
+def test_migration_adds_missing_column_to_old_database(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    # A messages table as created before Phase J (no `usage` column).
+    conn.executescript("""
+        CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL,
+            content TEXT NOT NULL, sources TEXT, retrieval TEXT, document_filter TEXT, error TEXT, created_at TEXT NOT NULL);
+    """)
+    conn.close()
+    init_db(path)
+    conn = get_connection(path)
+    assert "usage" in {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
+    conn.close()

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS messages (
     retrieval        TEXT,                           -- JSON retrieval info
     document_filter  TEXT,                           -- JSON array of document IDs used
     error            TEXT,                           -- set if generation failed
+    usage            TEXT,                           -- JSON: model, tokens, latency (assistant only)
     created_at       TEXT NOT NULL
 );
 
@@ -66,6 +67,24 @@ CREATE TABLE IF NOT EXISTS settings (
     value  TEXT NOT NULL                             -- JSON-encoded value
 );
 """
+
+
+# Columns added after the first release. `CREATE TABLE IF NOT EXISTS` never
+# changes an existing table, so databases created earlier get them here.
+# (A real project would use a migration tool such as Alembic; this is the
+# minimal, transparent version of the same idea.)
+_ADDED_COLUMNS = [
+    ("messages", "usage", "TEXT"),  # Phase J
+]
+
+
+def _add_missing_columns(connection: sqlite3.Connection) -> None:
+    for table, column, column_type in _ADDED_COLUMNS:
+        existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            # Table/column names come from the constant above, never from user input.
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+            logger.info("database_column_added", extra={"table": table, "column": column})
 
 
 def get_connection(db_path: Path) -> sqlite3.Connection:
@@ -94,6 +113,7 @@ def init_db(db_path: Path) -> None:
         # task writes, e.g. the UI polling document status during processing.
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA)
+        _add_missing_columns(connection)
         connection.commit()
     finally:
         connection.close()

@@ -27,9 +27,10 @@ from app.core.exceptions import (
 )
 from app.db.database import get_connection
 from app.db.repositories import DocumentRecord, DocumentRepository
-from app.services import embedding_service, settings_service, vector_store_service
+from app.services import embedding_service, settings_service, suggestion_service, vector_store_service
 from app.services.chunking_service import chunk_sections
 from app.services.extraction_service import extract_text
+from app.services.llm_service import get_llm_provider
 from app.services.preprocessing_service import preprocess_sections
 from app.utils.file_validation import (
     get_file_type,
@@ -172,6 +173,7 @@ def process_document(document_id: str, settings: Settings) -> None:
             page_count=result.page_count,
             chunk_size=runtime.chunk_size,
             chunk_overlap=runtime.chunk_overlap,
+            suggested_questions=result.suggested_questions,
         )
         logger.info(
             "document_processed",
@@ -208,6 +210,7 @@ def _remove_partial_vectors(document_id: str, settings: Settings) -> None:
 class PipelineResult:
     chunk_count: int
     page_count: int | None
+    suggested_questions: list[str]
 
 
 def _run_pipeline(
@@ -216,7 +219,7 @@ def _run_pipeline(
     """
     The ingestion pipeline, Phases 2–6:
 
-        file ─▶ extract ─▶ clean ─▶ chunk ─▶ embed ─▶ store in ChromaDB
+        file ─▶ extract ─▶ clean ─▶ chunk ─▶ embed ─▶ store in ChromaDB ─▶ suggest questions
 
     Raises an AppError at the first step that fails.
     """
@@ -304,7 +307,13 @@ def _run_pipeline(
             "store_ms": round((time.perf_counter() - started) * 1000, 1),
         },
     )
-    return PipelineResult(chunk_count=stored, page_count=extraction.page_count)
+    # Example questions for the chat's empty state (best effort, never fails the document).
+    provider = get_llm_provider(settings) if settings.llm_suggest_questions else None
+    suggestions = suggestion_service.suggest_questions(sections, chunks, record.filename, provider)
+
+    return PipelineResult(
+        chunk_count=stored, page_count=extraction.page_count, suggested_questions=suggestions
+    )
 
 
 # --- Queries ----------------------------------------------------------------------
