@@ -19,7 +19,7 @@ Only Caddy is reachable from outside. It adds HTTPS and a password, and it serve
 | Item | Approx. cost |
 |---|---|
 | `t3.small` (2 vCPU, 2 GB RAM) | ~$15 / month |
-| 30 GB gp3 disk | ~$2.40 / month |
+| 20–30 GB gp3 disk | ~$2–3 / month |
 | Public IPv4 address (Elastic IP) | ~$3.60 / month |
 | **Total** | **~$21 / month** |
 
@@ -29,7 +29,8 @@ Only Caddy is reachable from outside. It adds HTTPS and a password, and it serve
 
 ## 1. Launch the instance
 
-In the AWS console, go to **EC2 → Launch instance**:
+In the AWS console, go to **EC2 → Launch instance**. On the Free plan, your account is locked to one region, the one shown in the console. Use that region, because switching requires upgrading to a paid plan.
+
 
 | Setting | Value |
 |---|---|
@@ -37,8 +38,8 @@ In the AWS console, go to **EC2 → Launch instance**:
 | AMI | **Ubuntu Server 24.04 LTS** (x86_64) |
 | Instance type | **t3.small**. `t3.micro` (1 GB) is too small for PyTorch and the frontend build. |
 | Key pair | Create one (`docqa-key`, `.pem`), download it, then run `chmod 400 docqa-key.pem` |
-| Network / security group | Allow **SSH (22) from *My IP*** only, plus **HTTP (80)** and **HTTPS (443)** from *Anywhere*. |
-| Storage | **30 GiB gp3**. The backend image alone is about 2.3 GB, plus build cache. |
+| Network / security group | Allow **SSH (22) from *My IP*** only, plus **HTTP (80)** and **HTTPS (443)** from *Anywhere*. Check that the HTTP and HTTPS boxes are ticked: without them, Caddy can't get a certificate and the site won't load. |
+| Storage | **20–30 GiB gp3**. Measured on 20 GiB after the first build: 12 GB used (OS, 3.8 GB of images, 4.8 GB of build cache). If space gets short, run `docker builder prune -af`. |
 
 Then go to **EC2 → Elastic IPs → Allocate**, and **Associate** it with the instance. Without an Elastic IP, the public IP changes every time the instance stops, and the domain from step 4 would break.
 
@@ -133,7 +134,7 @@ cd ~/docqa
 C="docker compose -f deploy/docker-compose.prod.yml"
 
 $C logs -f backend                     # follow backend logs
-$C restart backend                     # e.g. after editing backend/.env
+$C up -d backend                       # apply changes to backend/.env (restart alone won't)
 git pull && $C up -d --build           # deploy a new version
 $C down                                # stop (data volumes are kept)
 docker system prune -f                 # free disk taken by old images/build cache
@@ -150,8 +151,10 @@ The containers have `restart: unless-stopped` and Docker starts on boot, so the 
 | Build fails with *"Temporary failure in name resolution"* | Docker's build network can't reach DNS on Ubuntu hosts. The compose file already builds with `network: host`. Make sure you're using the prod compose file. |
 | Build refuses `network: host` (an *entitlement* error) | Newer Compose versions build through Bake, which asks for permission to use the host network. Run with `COMPOSE_BAKE=false docker compose ... up -d --build`. |
 | Build gets *Killed* | Out of memory. Check `swapon --show`, since swap from step 2 must be active. |
+| Site doesn't load at all; Caddy logs show *"Timeout during connect (likely firewall problem)"* | Ports 80/443 aren't open. EC2 → instance → **Security** tab → security group → **Edit inbound rules**: add HTTP and HTTPS rules with source **Anywhere-IPv4** (`0.0.0.0/0`), then `$C restart caddy`. |
 | Browser shows a certificate error / Caddy logs ACME errors | Ports 80 and 443 must be open in the security group, and the domain must resolve to the Elastic IP. If Let's Encrypt fails, Caddy retries automatically, and can fall back to ZeroSSL. |
-| Answers say the LLM is unavailable | `OPENAI_API_KEY` is missing, or the OpenAI account has no credit. Fix `backend/.env`, then `$C restart backend`. |
+| `/api/health` shows `"llm": "configured"` without a key | A comment on the same line as an empty value: Compose reads `OPENAI_API_KEY=  # text` as the value `# text`. Keep comments on their own line, then `$C up -d backend` (`restart` does not reload `.env`). |
+| Answers say the LLM is unavailable | `OPENAI_API_KEY` is missing, or the OpenAI account has no credit. Fix `backend/.env`, then `$C up -d backend` (a plain `restart` does not re-read `.env`). |
 | Disk full | `docker system prune -f`. Check usage with `df -h`. |
 
 ## 9. Taking it down
