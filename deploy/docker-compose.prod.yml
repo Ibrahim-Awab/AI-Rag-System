@@ -1,0 +1,58 @@
+# Production deployment: Caddy (HTTPS + password) in front of backend and frontend.
+# Only Caddy is reachable from outside; the app containers are internal.
+#
+#   cp deploy/Caddyfile.example deploy/Caddyfile     # then edit it
+#   cp backend/.env.example backend/.env             # set OPENAI_API_KEY, APP_ENV=production
+#   docker compose -f deploy/docker-compose.prod.yml up -d --build
+#
+# Full guide: docs/deployment.md
+name: docqa
+
+services:
+  backend:
+    build:
+      context: ../backend
+      network: host          # build-time DNS workaround (see docs/technical-guide.md §16)
+    env_file:
+      - path: ../backend/.env
+        required: false
+    environment:
+      APP_ENV: production
+    volumes:
+      - rag-data:/app/data
+      - rag-storage:/app/storage
+      - rag-chroma:/app/chroma_db
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ../frontend
+      network: host
+      args:
+        # Relative URL: the browser calls /api on the same domain, and Caddy routes it.
+        NEXT_PUBLIC_API_BASE_URL: /api
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11.9
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"        # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data     # certificates — keep this volume, or Let's Encrypt rate limits may bite
+      - caddy-config:/config
+    depends_on:
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  rag-data:
+  rag-storage:
+  rag-chroma:
+  caddy-data:
+  caddy-config:

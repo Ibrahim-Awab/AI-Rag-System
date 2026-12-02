@@ -1,0 +1,32 @@
+# Caddy: HTTPS + password + routing in front of DocQA.
+# Copy to deploy/Caddyfile (git-ignored) and fill in:
+#   1. your domain (or <server-ip>.sslip.io if you don't have one)
+#   2. a username and a bcrypt password hash:
+#        docker run --rm caddy:2.11.9 caddy hash-password --plaintext 'your-password'
+#
+# Caddy gets and renews the HTTPS certificate from Let's Encrypt automatically
+# (ports 80 and 443 must be reachable from the internet).
+
+docqa.example.com {
+	# The app has no login of its own: protect everything with a password.
+	basic_auth {
+		admin $2a$14$REPLACE_WITH_THE_OUTPUT_OF_caddy_hash-password
+	}
+
+	# /api/* → FastAPI, everything else → Next.js. One origin, so no CORS needed.
+	handle /api/* {
+		reverse_proxy backend:8000
+	}
+	handle {
+		reverse_proxy frontend:3000
+	}
+
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		-Server
+	}
+}

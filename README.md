@@ -144,7 +144,7 @@ docs/technical-guide.md   the full guide: every phase, decision and measurement
 
 ## Documentation
 
-The **[technical guide](docs/technical-guide.md)** explains the whole system in depth — for each of the 14 pipeline phases: what happens, why, the libraries involved, inputs and outputs, internals, failure handling and real examples — plus the [architectural decisions](docs/technical-guide.md#6-architectural-decisions), the [API reference](docs/technical-guide.md#8-api-reference), [configuration](docs/technical-guide.md#10-configuration), [security](docs/technical-guide.md#11-security) and [testing strategy](docs/technical-guide.md#13-testing-strategy). Interactive API docs: http://localhost:8000/docs.
+The **[technical guide](docs/technical-guide.md)** explains the whole system in depth — for each of the 14 pipeline phases: what happens, why, the libraries involved, inputs and outputs, internals, failure handling and real examples — plus the [architectural decisions](docs/technical-guide.md#6-architectural-decisions), the [API reference](docs/technical-guide.md#8-api-reference), [configuration](docs/technical-guide.md#10-configuration), [security](docs/technical-guide.md#11-security) and [testing strategy](docs/technical-guide.md#13-testing-strategy). To put it online, the **[deployment guide](docs/deployment.md)** walks through a single AWS EC2 instance with Docker Compose and Caddy (HTTPS + password). Interactive API docs: http://localhost:8000/docs.
 
 Useful entry points for exploring the pipeline from the command line (in `backend/`, venv active):
 

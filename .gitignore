@@ -31,3 +31,6 @@ next-env.d.ts
 .idea/
 .DS_Store
 *.log
+
+# Deployment: the real Caddyfile contains your password hash
+deploy/Caddyfile

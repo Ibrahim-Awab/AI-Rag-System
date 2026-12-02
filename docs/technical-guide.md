@@ -1744,6 +1744,8 @@ Data lives in three named volumes — `rag-data` (SQLite), `rag-storage` (upload
 **Verified** (Docker 29, legacy builder): both images built; containers run as non-root, the backend reports healthy, the API key is absent when no `.env` is given; the README screenshots were captured from these containers, and the end-to-end test (`npm run e2e`) passes all 7 steps against them. `docker compose` itself could not be run on the development machine (Compose plugin not installed) — the services were started with the equivalent `docker run` commands.
 
 ### Before exposing it beyond your machine
+**Step-by-step production setup: [deployment.md](deployment.md)** (one EC2 instance, `deploy/docker-compose.prod.yml`, Caddy for HTTPS and a password; it covers the points below.)
+
 This is a single-user application. Before putting it on a network:
 - add **authentication** (none exists — anyone who can reach the API can upload, read and delete documents);
 - serve over **HTTPS** behind a reverse proxy (e.g. Caddy or nginx) and restrict `CORS_ORIGINS` to that origin;
