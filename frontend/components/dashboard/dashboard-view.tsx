@@ -49,8 +49,9 @@ export function DashboardView() {
         <div className="flex items-start gap-3 rounded-lg border border-warning/30 bg-warning/5 p-4 text-sm">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
           <p>
-            <span className="font-medium">LLM not configured.</span> Upload and search work, but answers need{" "}
-            <code className="rounded bg-muted px-1 py-0.5 text-xs">OPENAI_API_KEY</code> in <code className="rounded bg-muted px-1 py-0.5 text-xs">backend/.env</code>.
+            <span className="font-medium">LLM not configured.</span> Upload and search work, but answers need an API key (
+            <code className="rounded bg-muted px-1 py-0.5 text-xs">OPENAI_API_KEY</code> or{" "}
+            <code className="rounded bg-muted px-1 py-0.5 text-xs">GEMINI_API_KEY</code>) in <code className="rounded bg-muted px-1 py-0.5 text-xs">backend/.env</code>.
           </p>
         </div>
       )}

@@ -76,10 +76,13 @@ class Settings(BaseSettings):
     chat_history_turns: int = Field(default=3, ge=0, le=20)
 
     # --- LLM ---
-    llm_provider: Literal["openai"] = "openai"
+    llm_provider: Literal["openai", "gemini"] = "openai"
     # SecretStr hides the value in logs/repr: str(settings) shows '**********'.
     openai_api_key: SecretStr = SecretStr("")
     openai_model: str = "gpt-4o-mini"
+    # Used when LLM_PROVIDER=gemini (Google AI Studio key).
+    gemini_api_key: SecretStr = SecretStr("")
+    gemini_model: str = "gemini-2.5-flash"
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     llm_max_tokens: int = Field(default=800, ge=1)
     llm_timeout_seconds: float = Field(default=30, gt=0)
@@ -125,8 +128,14 @@ class Settings(BaseSettings):
 
     @property
     def llm_configured(self) -> bool:
-        """True when an API key is present. We never send a test request just to check."""
-        return bool(self.openai_api_key.get_secret_value().strip())
+        """True when the chosen provider's API key is present. We never send a test request just to check."""
+        key = self.gemini_api_key if self.llm_provider == "gemini" else self.openai_api_key
+        return bool(key.get_secret_value().strip())
+
+    @property
+    def llm_model(self) -> str:
+        """Model name of the chosen provider."""
+        return self.gemini_model if self.llm_provider == "gemini" else self.openai_model
 
     @property
     def auth_enabled(self) -> bool:

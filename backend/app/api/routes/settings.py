@@ -38,7 +38,7 @@ def _build_response(retrieval: RetrievalSettings, settings: Settings) -> Setting
         ),
         llm=LLMInfo(
             provider=settings.llm_provider,
-            model=settings.openai_model,
+            model=settings.llm_model,
             configured=settings.llm_configured,
         ),
     )

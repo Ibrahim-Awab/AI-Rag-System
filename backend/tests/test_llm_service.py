@@ -18,7 +18,7 @@ from app.core.exceptions import (
     LLMRateLimitError,
     LLMTimeoutError,
 )
-from app.services.llm_service import OpenAIProvider, get_llm_provider
+from app.services.llm_service import GeminiProvider, OpenAIProvider, get_llm_provider
 
 @pytest.fixture(autouse=True)
 def no_retry_sleep(monkeypatch):
@@ -173,3 +173,45 @@ def test_real_openai_call():
     )
     assert "OK" in result.answer
     assert result.prompt_tokens > 0
+
+
+# --- Gemini (OpenAI-compatible endpoint) ----------------------------------------
+
+def gemini_settings(**overrides) -> Settings:
+    return Settings(_env_file=None, llm_provider="gemini", gemini_api_key="g-test",
+                    openai_api_key="", embedding_preload=False, **overrides)
+
+
+def test_gemini_is_selected_and_configured_by_its_own_key():
+    assert isinstance(get_llm_provider(gemini_settings()), GeminiProvider)
+    # An OpenAI key alone doesn't configure Gemini, and the reverse.
+    assert not Settings(_env_file=None, llm_provider="gemini", openai_api_key="sk-x", embedding_preload=False).llm_configured
+    assert not Settings(_env_file=None, llm_provider="openai", gemini_api_key="g-x", embedding_preload=False).llm_configured
+    assert gemini_settings().llm_configured
+    assert gemini_settings().llm_model == "gemini-2.5-flash"
+
+
+def test_gemini_request_uses_its_model_endpoint_and_no_thinking():
+    provider = GeminiProvider(gemini_settings())
+    completions = FakeCompletions()
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    provider.generate(MESSAGES)
+    assert completions.kwargs["model"] == "gemini-2.5-flash"
+    assert completions.kwargs["reasoning_effort"] == "none"
+    assert "generativelanguage.googleapis.com" in provider.base_url
+
+
+def test_openai_requests_have_no_gemini_only_parameters():
+    provider, completions = provider_with()
+    provider.generate(MESSAGES)
+    assert "reasoning_effort" not in completions.kwargs
+    assert provider.base_url is None
+
+
+def test_gemini_auth_error_names_the_right_key():
+    provider = GeminiProvider(gemini_settings())
+    provider._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions(status_error(openai.AuthenticationError, 401)))
+    )
+    with pytest.raises(LLMProviderError, match="GEMINI_API_KEY"):
+        provider.generate(MESSAGES)

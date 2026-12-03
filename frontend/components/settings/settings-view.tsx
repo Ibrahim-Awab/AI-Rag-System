@@ -198,7 +198,7 @@ export function SettingsView() {
                 />
                 {!data.llm.configured && (
                   <p className="pt-1 text-xs text-muted-foreground">
-                    Set <code>OPENAI_API_KEY</code> in <code>backend/.env</code> and restart the backend.
+                    Set an API key (<code>OPENAI_API_KEY</code>, or <code>GEMINI_API_KEY</code> with <code>LLM_PROVIDER=gemini</code>) in <code>backend/.env</code> and restart the backend.
                   </p>
                 )}
               </CardContent>

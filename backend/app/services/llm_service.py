@@ -5,6 +5,10 @@ The rest of the app talks to an `LLMProvider`, never to the OpenAI SDK
 directly. Adding another provider (Anthropic, a local model via Ollama, ...)
 means writing one more subclass and one more branch in `get_llm_provider()`.
 
+Two providers exist: OpenAI, and Gemini. Google offers an OpenAI-compatible
+endpoint, so `GeminiProvider` is `OpenAIProvider` pointed at a different URL
+with a different key and model: same SDK, same error handling.
+
 Every provider-specific exception is translated into one of our domain
 errors here, so the API returns clear messages:
 
@@ -68,6 +72,9 @@ class LLMProvider(ABC):
 
 class OpenAIProvider(LLMProvider):
     name = "openai"
+    key_env_name = "OPENAI_API_KEY"   # only used in error messages
+    base_url: str | None = None       # None = the SDK's default (api.openai.com)
+    extra_params: dict = {}           # provider-specific fields added to every request
     RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)  # seconds before the 2nd and 3rd attempt
 
     def __init__(self, settings: Settings) -> None:
@@ -88,7 +95,9 @@ class OpenAIProvider(LLMProvider):
             # max_retries=0: we retry ourselves (see _create_with_retries). The
             # SDK's own retries treat every 429 alike and would also retry
             # "out of credit" errors, where waiting can't help.
-            self._client = openai.OpenAI(api_key=self._api_key, max_retries=0, timeout=self._timeout)
+            self._client = openai.OpenAI(
+                api_key=self._api_key, base_url=self.base_url, max_retries=0, timeout=self._timeout
+            )
         return self._client
 
     @staticmethod
@@ -123,6 +132,7 @@ class OpenAIProvider(LLMProvider):
                     messages=messages,
                     temperature=self._temperature,          # low = factual, repeatable answers
                     max_completion_tokens=self._max_tokens,  # cap on the ANSWER length
+                    **self.extra_params,
                 )
             except Exception as exc:
                 if delay is None or not self._is_transient(exc):
@@ -142,11 +152,11 @@ class OpenAIProvider(LLMProvider):
         try:
             response = self._create_with_retries(messages)
         except openai.AuthenticationError as exc:
-            raise self._error(exc, LLMProviderError("LLM authentication failed — check OPENAI_API_KEY."))
+            raise self._error(exc, LLMProviderError(f"LLM authentication failed — check {self.key_env_name}."))
         except openai.PermissionDeniedError as exc:
             raise self._error(exc, LLMProviderError(f"This API key has no access to the model '{self.model}'."))
         except openai.NotFoundError as exc:
-            raise self._error(exc, LLMProviderError(f"The model '{self.model}' was not found. Check OPENAI_MODEL."))
+            raise self._error(exc, LLMProviderError(f"The model '{self.model}' was not found. Check the model name in backend/.env."))
         except openai.RateLimitError as exc:
             if self._is_quota_error(exc):
                 raise self._error(exc, LLMQuotaExceededError())
@@ -195,8 +205,26 @@ class OpenAIProvider(LLMProvider):
         return mapped
 
 
+class GeminiProvider(OpenAIProvider):
+    """Google Gemini through its OpenAI-compatible endpoint."""
+
+    name = "gemini"
+    key_env_name = "GEMINI_API_KEY"
+    base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    # Gemini 2.5 models "think" before answering, and those hidden tokens would
+    # count against the answer-length cap. Not needed for answering from context.
+    extra_params = {"reasoning_effort": "none"}
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self.model = settings.gemini_model
+        self._api_key = settings.gemini_api_key.get_secret_value().strip()
+
+
 def get_llm_provider(settings: Settings) -> LLMProvider:
     """Choose the provider from LLM_PROVIDER. One branch per supported provider."""
     if settings.llm_provider == "openai":
         return OpenAIProvider(settings)
+    if settings.llm_provider == "gemini":
+        return GeminiProvider(settings)
     raise LLMNotConfiguredError(f"Unknown LLM_PROVIDER '{settings.llm_provider}'.")

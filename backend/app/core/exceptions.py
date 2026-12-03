@@ -122,7 +122,7 @@ class VectorStoreError(AppError):
 class LLMNotConfiguredError(AppError):
     code = "LLM_NOT_CONFIGURED"
     status_code = 503
-    default_message = "The LLM is not configured. Set OPENAI_API_KEY in backend/.env."
+    default_message = "The LLM is not configured. Set the API key (OPENAI_API_KEY or GEMINI_API_KEY) in backend/.env."
 
 
 class LLMRateLimitError(AppError):
