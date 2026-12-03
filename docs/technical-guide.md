@@ -1609,6 +1609,7 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api
 | Zip bombs (DOCX/PPTX/XLSX are ZIPs) | Check total uncompressed size of the archive entries before parsing (reject if > 10× the size limit). |
 | Prompt injection via document content | Context delimited and labelled as data; system prompt states rules; LLM has no tools or side effects, so the impact is limited to answer quality. Documented as a known RAG risk. |
 | XSS from LLM/document text | Frontend renders markdown with `react-markdown` (no raw HTML). |
+| Access to a public deployment | Optional demo login (`DEMO_PASSWORD`): `/login` page → HttpOnly, SameSite=Lax cookie signed with HMAC-SHA256 (`SESSION_SECRET`), checked by a backend middleware on every `/api` route except `/api/health` and `/api/auth/*`, and by Caddy (`forward_auth`) for pages. Password compared in constant time; `?next=` only accepts same-site paths. Off when `DEMO_PASSWORD` is empty. See [deployment.md §5](deployment.md#5-configure-caddy-https--login-gate). |
 | CORS | Only `CORS_ORIGINS` allowed. |
 | SQL injection | Parameterised queries (`?` placeholders) only. |
 | Dependencies | Pinned versions in `requirements.txt` / `package-lock.json`. |

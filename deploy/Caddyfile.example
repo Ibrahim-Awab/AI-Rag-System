@@ -1,23 +1,39 @@
-# Caddy: HTTPS + password + routing in front of DocQA.
-# Copy to deploy/Caddyfile (git-ignored) and fill in:
-#   1. your domain (or <server-ip>.sslip.io if you don't have one)
-#   2. a username and a bcrypt password hash:
-#        docker run --rm caddy:2.11.9 caddy hash-password --plaintext 'your-password'
+# Caddy: HTTPS + login gate + routing in front of DocQA.
+# Copy to deploy/Caddyfile (git-ignored) and replace the domain with yours
+# (or <server-ip>.sslip.io if you don't have one).
+#
+# The password itself is DEMO_PASSWORD in backend/.env — the app has its own
+# login page (/login), so no browser password popup is involved.
 #
 # Caddy gets and renews the HTTPS certificate from Let's Encrypt automatically
 # (ports 80 and 443 must be reachable from the internet).
 
 docqa.example.com {
-	# The app has no login of its own: protect everything with a password.
-	basic_auth {
-		admin $2a$14$REPLACE_WITH_THE_OUTPUT_OF_caddy_hash-password
-	}
-
-	# /api/* → FastAPI, everything else → Next.js. One origin, so no CORS needed.
+	# /api/* → FastAPI. The backend checks the login cookie itself
+	# (except /api/health and /api/auth/*).
 	handle /api/* {
 		reverse_proxy backend:8000
 	}
+
+	# The login page and the JS/CSS/fonts it needs are public.
+	@public path /login /_next/static/* /favicon.ico
+	handle @public {
+		reverse_proxy frontend:3000
+	}
+
+	# Every other page: ask the backend whether the visitor is logged in
+	# (it reads the session cookie). 204 → serve the page; 401 → login page,
+	# coming back to the same page afterwards.
 	handle {
+		forward_auth backend:8000 {
+			uri /api/auth/check
+			@logged_out status 401
+			handle_response @logged_out {
+				# The "*" matters: without it Caddy reads "/login?..." as a path
+				# matcher, nothing matches, and the page is served anyway.
+				redir * /login?next={http.request.uri.path} 302
+			}
+		}
 		reverse_proxy frontend:3000
 	}
 

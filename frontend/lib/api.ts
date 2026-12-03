@@ -59,6 +59,19 @@ async function parseError(response: Response): Promise<ApiError> {
   }
 }
 
+/**
+ * The demo login expired (or was never done): go to the login page and come
+ * back here afterwards. Only the protected deployment ever answers UNAUTHORIZED.
+ */
+function redirectIfLoggedOut(error: ApiError): ApiError {
+  if (error.code === "UNAUTHORIZED" && typeof window !== "undefined" && window.location.pathname !== "/login") {
+    // A full page load on purpose: in production the server (Caddy) decides who may see pages.
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+    window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname)}`);
+  }
+  return error;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -69,7 +82,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError(FRIENDLY.NETWORK_ERROR, "NETWORK_ERROR", 0);
   }
-  if (!response.ok) throw await parseError(response);
+  if (!response.ok) throw redirectIfLoggedOut(await parseError(response));
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
@@ -97,9 +110,11 @@ function uploadDocument(file: File, onProgress?: (percent: number) => void): Pro
       if (xhr.status >= 200 && xhr.status < 300) return resolve(body as DocumentItem);
       const error = (body as ApiErrorBody | null)?.error;
       reject(
-        error
-          ? new ApiError(error.message, error.code, xhr.status, error.details, error.request_id)
-          : new ApiError(`Upload failed (${xhr.status})`, "HTTP_ERROR", xhr.status),
+        redirectIfLoggedOut(
+          error
+            ? new ApiError(error.message, error.code, xhr.status, error.details, error.request_id)
+            : new ApiError(`Upload failed (${xhr.status})`, "HTTP_ERROR", xhr.status),
+        ),
       );
     };
     xhr.onerror = () => reject(new ApiError(FRIENDLY.NETWORK_ERROR, "NETWORK_ERROR", 0));
@@ -111,6 +126,10 @@ function uploadDocument(file: File, onProgress?: (percent: number) => void): Pro
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
+
+  // Demo login (only enforced when the backend has DEMO_PASSWORD set)
+  login: (password: string) => request<void>("/auth/login", { method: "POST", ...json({ password }) }),
+  authCheck: () => request<void>("/auth/check"),
 
   // Documents
   listDocuments: () => request<DocumentItem[]>("/documents"),

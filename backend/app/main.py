@@ -26,13 +26,13 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
-from app.api.routes import chat, documents, evaluation, health
+from app.api.routes import auth, chat, documents, evaluation, health
 from app.api.routes import settings as settings_routes
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging, request_id_var
 from app.db.database import init_db
-from app.services import embedding_service
+from app.services import auth_service, embedding_service
 from app.services.document_service import recover_interrupted_documents
 
 logger = logging.getLogger(__name__)
@@ -107,8 +107,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Middleware -----------------------------------------------------------
     # Starlette runs middleware in reverse order of registration (last added =
     # outermost). Resulting order for an incoming request:
-    #   CORS -> request context (ID, logging, 500s) -> body size limit -> routes
+    #   CORS -> request context (ID, logging, 500s) -> body size limit -> login check -> routes
     # so even a 413 from the size limit gets a request ID, a log line and CORS headers.
+
+    # Reachable without logging in: the login itself, and health (Docker's
+    # healthcheck and the sidebar status poll it).
+    public_paths = ("/api/health", "/api/auth/")
+
+    @app.middleware("http")
+    async def require_login_middleware(request: Request, call_next):
+        """With DEMO_PASSWORD set, every other /api route needs a valid session cookie."""
+        path = request.url.path
+        if (
+            settings.auth_enabled
+            and request.method != "OPTIONS"  # CORS preflights never carry cookies
+            and path.startswith("/api/")
+            and not path.startswith(public_paths)
+            and not auth_service.is_valid_session(request.cookies.get(auth_service.COOKIE_NAME), settings)
+        ):
+            return error_response(401, "UNAUTHORIZED", "Please log in.")
+        return await call_next(request)
 
     @app.middleware("http")
     async def limit_body_size_middleware(request: Request, call_next):
@@ -196,6 +214,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # --- Routers --------------------------------------------------------------
     app.include_router(health.router, prefix="/api")
+    app.include_router(auth.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")
     app.include_router(chat.router, prefix="/api")
     app.include_router(settings_routes.router, prefix="/api")

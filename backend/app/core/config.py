@@ -87,6 +87,16 @@ class Settings(BaseSettings):
     # Without an API key, or when false, suggestions are derived from headings instead.
     llm_suggest_questions: bool = True
 
+    # --- Demo login ---
+    # Empty = no login (local development). When set, every /api route except
+    # /api/health and /api/auth/* needs the session cookie that
+    # POST /api/auth/login hands out for this password.
+    demo_password: SecretStr = SecretStr("")
+    # Key that signs session cookies. Empty = a random key per process, so a
+    # restart logs everyone out. Set it to keep sessions across restarts.
+    session_secret: SecretStr = SecretStr("")
+    session_days: int = Field(default=7, ge=1, le=90)
+
     @model_validator(mode="after")
     def _validate_and_resolve(self) -> "Settings":
         # Overlap must be smaller than the chunk, otherwise the splitter could
@@ -117,6 +127,11 @@ class Settings(BaseSettings):
     def llm_configured(self) -> bool:
         """True when an API key is present. We never send a test request just to check."""
         return bool(self.openai_api_key.get_secret_value().strip())
+
+    @property
+    def auth_enabled(self) -> bool:
+        """True when a demo password is set, i.e. the API requires a login."""
+        return bool(self.demo_password.get_secret_value())
 
 
 @lru_cache

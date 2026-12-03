@@ -149,3 +149,17 @@ class LLMProviderError(AppError):
     code = "LLM_ERROR"
     status_code = 502
     default_message = "The LLM provider returned an error."
+
+
+# --- Demo login -----------------------------------------------------------------
+
+class InvalidPasswordError(AppError):
+    code = "INVALID_PASSWORD"
+    status_code = 401
+    default_message = "Wrong password."
+
+
+class UnauthorizedError(AppError):
+    code = "UNAUTHORIZED"
+    status_code = 401
+    default_message = "Please log in."

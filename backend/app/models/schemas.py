@@ -349,3 +349,9 @@ class EvaluationReportResponse(BaseModel):
     answerable_coverage: float
     unanswerable_rejected: float
     per_question: list[QuestionResultResponse]
+
+
+# --- Demo login ---------------------------------------------------------------
+
+class LoginRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=200)

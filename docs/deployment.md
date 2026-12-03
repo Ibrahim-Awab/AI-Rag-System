@@ -4,11 +4,11 @@ This guide puts the whole app (backend, frontend and an HTTPS reverse proxy) on 
 
 ```
 Internet ──HTTPS──▶ Caddy (:443) ──/api/*──▶ backend  (FastAPI, :8000, internal)
-                       │  password ──────────▶ frontend (Next.js, :3000, internal)
+                       │  login cookie ──────▶ frontend (Next.js, :3000, internal)
                        └─ automatic Let's Encrypt certificate
 ```
 
-Only Caddy is reachable from outside. It adds HTTPS and a password, and it serves the frontend and `/api` from the same domain, so the browser never needs CORS.
+Only Caddy is reachable from outside. It adds HTTPS, sends visitors who aren't logged in to the app's `/login` page, and serves the frontend and `/api` from the same domain, so the browser never needs CORS.
 
 **Why not Vercel for the frontend?** The backend runs PyTorch, keeps vectors (Chroma) and SQLite on local disk, and stores uploads. That needs about 2 GB of RAM and a persistent disk, which rules out serverless platforms. Since a VM is needed anyway, putting the frontend on the same VM avoids a second deployment, CORS, and HTTPS mixed-content problems.
 
@@ -76,9 +76,15 @@ nano backend/.env
 In `backend/.env`, set:
 
 ```ini
-OPENAI_API_KEY=sk-...          # without it, everything works except writing the final answer
-LLM_SUGGEST_QUESTIONS=false    # optional: saves one LLM call per uploaded document
+DEMO_PASSWORD=choose-a-demo-password
+SESSION_SECRET=<output of: python3 -c "import secrets; print(secrets.token_hex(32))">
+# without a key, everything works except writing the final answer
+OPENAI_API_KEY=sk-...
+# optional: saves one LLM call per uploaded document
+LLM_SUGGEST_QUESTIONS=false
 ```
+
+Keep comments on their own line: Docker Compose reads `KEY=value  # text` as part of the value.
 
 `APP_ENV=production` is already set by the production compose file. `CORS_ORIGINS` doesn't matter here, because everything is served from one origin.
 
@@ -87,19 +93,12 @@ LLM_SUGGEST_QUESTIONS=false    # optional: saves one LLM call per uploaded docum
 - **No domain?** Use **`<ELASTIC-IP-with-dashes-or-dots>.sslip.io`**, for example `13.40.12.7.sslip.io`. sslip.io is a free DNS service that resolves this name to that IP, so Caddy can get a real HTTPS certificate for it.
 - **Own a domain?** Create an **A record** (for example `docqa.yourname.dev`) pointing to the Elastic IP, and wait until `dig +short docqa.yourname.dev` returns the IP.
 
-## 5. Configure Caddy (HTTPS + password)
+## 5. Configure Caddy (HTTPS + login gate)
 
 ```bash
 cp deploy/Caddyfile.example deploy/Caddyfile     # deploy/Caddyfile is git-ignored
-
-# bcrypt hash of the demo password
-docker run --rm caddy:2.11.9 caddy hash-password --plaintext 'choose-a-demo-password'
-nano deploy/Caddyfile
+nano deploy/Caddyfile                            # replace docqa.example.com with your domain from step 4
 ```
-
-In `deploy/Caddyfile`:
-1. Replace `docqa.example.com` with your domain from step 4.
-2. Replace `admin` with the username you want, and replace the `$2a$14$REPLACE...` placeholder with the hash you just generated.
 
 To check the file:
 
@@ -108,7 +107,11 @@ docker run --rm -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9 
   caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # → "Valid configuration"
 ```
 
-**Why a password?** The app has no user accounts. Anyone who can reach it can upload, read and delete documents, and use your OpenAI key. For a portfolio, put the username and password in your CV or portfolio page next to the link.
+**Why a password?** The app has no user accounts. Anyone who can reach it can upload, read and delete documents, and use your OpenAI key. For a portfolio, put the password in your CV or portfolio page next to the link.
+
+**How the login works.** `POST /api/auth/login` checks `DEMO_PASSWORD` and sets an HttpOnly cookie signed with `SESSION_SECRET` (valid `SESSION_DAYS`). The backend rejects every other `/api` call without it (`401 UNAUTHORIZED`, except `/api/health`). For pages, Caddy asks the backend first (`forward_auth` → `GET /api/auth/check`) and redirects visitors who aren't logged in to `/login?next=<page>`.
+
+**Why not Caddy's `basic_auth`?** That was the first version. The browser's password popup didn't reliably appear when the demo was opened from a link on another site in a new tab: the tab just kept loading. Built-in browsers in apps like LinkedIn handle the popup badly too. Putting `user:password@` in the link doesn't help either: Chrome then refuses every `fetch()` the page makes ("Request cannot be constructed from a URL that includes credentials").
 
 ## 6. Build and start
 
@@ -123,7 +126,7 @@ docker compose -f deploy/docker-compose.prod.yml ps        # backend should beco
 docker compose -f deploy/docker-compose.prod.yml logs -f caddy   # watch the certificate being issued
 ```
 
-Open `https://<your-domain>`, enter the username and password, upload a document and ask a question.
+Open `https://<your-domain>`, enter the demo password on the login page, upload a document and ask a question.
 
 The embedding model loads in the background after start-up. The first upload may wait a few extra seconds.
 
